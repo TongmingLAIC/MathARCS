@@ -1,0 +1,31 @@
+.venv/
+.tools/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.matharcs/
+# Keep historical workspace state out of version control too.
+.mathlottery/
+runs/
+problems/
+config.yaml
+.vscode/
+.idea/
+.codex/
+*.egg-info/
+build/
+dist/
+.env
+.env.*
+!.env.example
+!.env.template
+*.log
+.coverage
+.coverage.*
+htmlcov/
+/docs/test-results.txt
+# Local experiment and per-run audit summaries.
+/audits/
+.DS_Store
