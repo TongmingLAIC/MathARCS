@@ -1,8 +1,9 @@
-"""Bounded native Solve teams with isolated conversations and shared evidence."""
+"""The team collaboration engine: a supervisor, autonomous workers and a shared proof board.
 
-from matharcs.solve.allocation import Allocation, enabled
-from matharcs.solve.attempts import bounded_backend
+Solve runs it on an informal problem. Formalize runs the same engine on Lean sources,
+with the controller's kernel check gating acceptance.
+"""
+
 from matharcs.solve.board import Message, SolveBoard
-from matharcs.solve.coordinator import SolveCoordinator
 
-__all__ = ["Allocation", "Message", "SolveBoard", "SolveCoordinator", "bounded_backend", "enabled"]
+__all__ = ["Message", "SolveBoard"]

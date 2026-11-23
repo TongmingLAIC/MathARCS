@@ -194,8 +194,10 @@ def test_injected_transport_does_not_share_mutable_board_identity(store):
     transport = SharedTransport()
     engine, run = setup(store, transport, parallel=2)
     coordinator = NativeRunner(engine).team
-    for identifier in ("primary", "peer"):
-        worker = SolveWorker(id=identifier, group="algebra", mode="peer", objective="Derive")
+    # Each conversation is bound to one of the run's pinned seats.
+    seats = [slot["id"] for slot in run.config["solve"]["agent_slots"]]
+    for identifier, seat in zip(("primary", "peer"), seats, strict=True):
+        worker = SolveWorker(id=identifier, group="algebra", mode="peer", objective="Derive", slot_id=seat)
         run.native.solve_team.workers[identifier] = worker
         attempt = coordinator.prepare_attempt(run, worker)
         receipt = coordinator.attempts.invoke(run, attempt,

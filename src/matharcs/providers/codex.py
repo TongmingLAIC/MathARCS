@@ -18,6 +18,41 @@ from matharcs.telemetry.activity import ActivityReporter
 from matharcs.telemetry.search import queries_from_call
 
 
+def provider_error(event) -> str:
+    """The provider's own sentence from a Codex error event.
+
+    Codex wraps the provider's JSON reply in a string, inside its own JSON event; a reader
+    needs the innermost message and its error code, not the wrapping.
+    """
+    found = {}
+
+    def innermost(value, depth=0) -> str:
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("{") and depth < 8:
+                try:
+                    return innermost(json.loads(text), depth + 1)
+                except json.JSONDecodeError:
+                    pass
+            return text
+        if not isinstance(value, dict):
+            return ""
+        code, status = value.get("code"), value.get("status")
+        if isinstance(code, str) and code.strip():
+            found.setdefault("code", code.strip())
+        if isinstance(status, int) and not isinstance(status, bool):
+            found.setdefault("status", f"HTTP {status}")
+        for key in ("error", "message", "detail"):
+            text = innermost(value[key], depth + 1) if value.get(key) else ""
+            if text:
+                return text
+        return ""
+
+    text = innermost(event)
+    notes = [found[key] for key in ("code", "status") if key in found]
+    return f"{text} ({', '.join(notes)})" if text and notes else text
+
+
 class NativeWorkBackend(WorkBackend):
     required_flags = ("--json", "--output-last-message", "--sandbox")
 
@@ -166,7 +201,7 @@ class NativeWorkBackend(WorkBackend):
         temp.mkdir(exist_ok=True)
         environment["TMPDIR"] = str(temp)
         # The runner's Conda environment supplies Python/SymPy to native shell commands.
-        usage, runtime, errors = {}, {}, []
+        usage, runtime, errors, messages = {}, {}, [], []
         tools_used = set()
         source_urls = set()
         search_queries = set()
@@ -217,6 +252,9 @@ class NativeWorkBackend(WorkBackend):
                             usage[key] = value
                 if kind in ("error", "turn.failed"):
                     errors.append(json.dumps(event, ensure_ascii=False))
+                    message = provider_error(event)
+                    if message and message not in messages:
+                        messages.append(message)
                 item = event.get("item") or {}
                 if isinstance(item, dict):
                     if (kind == "item.completed" and saw_session and not session_error
@@ -354,9 +392,11 @@ class NativeWorkBackend(WorkBackend):
                     "429",
                 )
             )
+            # The provider's sentence when it gave one; the raw events and stderr stay on disk.
             return BackendResult(
                 BackendStatus.RATE_LIMITED if limited else BackendStatus.FAILED,
-                error=diagnostic.strip()[:5000] or "Codex did not complete a native turn",
+                error=("\n".join(messages) or diagnostic.strip())[:5000]
+                or "Codex did not complete a native turn",
                 **metadata,
             )
         if not saw_session:

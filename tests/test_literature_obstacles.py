@@ -3,20 +3,19 @@
 import pytest
 from pydantic import ValidationError
 
+from matharcs.find.obstacles import carry_literature
+from matharcs.find.policy import assess_problem, assess_sources, normalized
 from matharcs.models import (
-    Candidate,
     Citation,
     EvidenceAssessment,
     LiteratureObstacle,
     LiteratureSearch,
     PriorResultComparison,
-    Review,
+    Problem,
     digest,
     now,
 )
-from matharcs.verify.auditor import audit
-from matharcs.verify.obstacles import carry_literature
-from matharcs.verify.policy import assess_novelty, assess_sources, normalized
+from matharcs.runtime.workflows import assess_selection
 
 URL = "https://example.org/paper"
 GAP = "Theorem 2 may already cover the odd case; full text was unavailable."
@@ -74,7 +73,6 @@ def test_explicit_source_comparison_can_discharge_specific_legacy_gap():
     assert result.unresolved_obstacle_ids == []
     assert result.obstacles[0]["resolution_supported"]
     assert result.comparisons[0]["supported"]
-    assert assess_novelty("POTENTIALLY_NEW", result) == "POTENTIALLY_NEW"
     assert search.unresolved == [GAP]  # Historical evidence is retained, not erased.
 
 
@@ -128,7 +126,6 @@ def test_resolved_checkbox_and_unrelated_evidence_do_not_remove_obstacles(damage
     result = assess_sources(citations, search, records)
     assert not result.supported
     assert result.unresolved_obstacle_ids
-    assert assess_novelty("POTENTIALLY_NEW", result) == "UNKNOWN"
 
 
 def test_prior_obstacle_cannot_be_omitted_or_relabeled_as_a_general_limit():
@@ -251,120 +248,89 @@ def test_v3_gap_deduplication_keeps_a_distinct_semantic_obligation_with_the_same
     assert not any(row["resolution_supported"] for row in assessment.obstacles)
 
 
-def test_audit_preserves_prior_and_inherited_literature_without_mutating_old_reviews():
-    old = Review(verdict="INCONCLUSIVE", truth_assessment="Unknown", proof_assessment="Not assessed",
-                 literature_search=LiteratureSearch(obstacles=[obstacle()]))
-    candidate = Candidate(id="candidate-example", claim="P(n)", proof="Proof", sha256=digest("P(n)\nProof"),
-                          source_iteration=0, reviews=[old])
-    fresh = Review(verdict="INCONCLUSIVE", truth_assessment="Unknown", proof_assessment="Not assessed")
-    result = audit(candidate, fresh, [], prior_literature=[LiteratureSearch(unresolved=[GAP])])
-    assert result.reviews[-1].literature_search.obstacles[0].id == "paper-odd"
-    assert result.reviews[-1].literature_search.unresolved == [GAP]
-    assert candidate.reviews == [old]
-    assert fresh.literature_search.obstacles == []
-
-
-def review_with_obstacle(closed):
+def selected(closed, identifier="odd-case"):
+    """A shortlist entry as a Find assistant submits it, with the receipts of that turn."""
     citations, search, records = inputs()
     if not closed:
         search.obstacles[0].status = "OPEN"
         search.obstacles[0].resolution = ""
-    return Review(verdict="INCONCLUSIVE", truth_assessment="Unknown", proof_assessment="Not assessed",
-                  citations=citations, literature_search=search), records
+    return Problem(id=identifier, title="Odd case", statement="Does P(n) hold for odd n?",
+                   source_url=URL, citations=citations, literature_search=search), records
 
 
-def test_first_verify_records_find_open_to_resolved_without_mutating_find_or_review():
-    found, records = review_with_obstacle(False)
-    found.evidence_assessment = assess_sources(found.citations, found.literature_search, records)
+def test_selection_preserves_saved_and_rediscovered_literature_without_mutating_old_problems():
+    saved = Problem(id="odd-case", title="Odd case", statement="Does P(n) hold for odd n?",
+                    source_url=URL, literature_search=LiteratureSearch(obstacles=[obstacle()]))
+    # The same question found again under another name still carries its open questions.
+    renamed = saved.model_copy(update={
+        "id": "another-name", "statement": "Does P(n)  hold for odd n?",
+        "literature_search": LiteratureSearch(unresolved=[GAP]),
+    })
+    unrelated = saved.model_copy(update={
+        "id": "unrelated", "statement": "Another question of the same paper",
+        "literature_search": LiteratureSearch(unresolved=["A gap of another question"]),
+    })
+    frozen = [item.model_dump() for item in (saved, renamed, unrelated)]
+    fresh = Problem(id="odd-case", title="Odd case", statement="Does P(n) hold for odd n?", source_url=URL)
+    result = assess_selection(fresh, [], [saved, renamed, unrelated])
+    assert result.literature_search.obstacles[0].id == "paper-odd"
+    assert result.literature_search.unresolved == [GAP]
+    assert [item.model_dump() for item in (saved, renamed, unrelated)] == frozen
+    assert fresh.literature_search.obstacles == []
+
+
+def test_repeated_selection_records_open_to_resolved_without_mutating_the_saved_problem():
+    found, records = selected(False)
+    found = assess_selection(found, records, [])
     frozen = found.model_dump()
-    fresh, records = review_with_obstacle(True)
+    fresh, records = selected(True)
     submitted = fresh.model_dump()
-    candidate = Candidate(id="candidate-example", claim="P(n)", proof="Proof",
-                          sha256=digest("P(n)\nProof"), source_iteration=0)
-    result = audit(candidate, fresh, [{"phase": "VERIFY", "result": record} for record in records],
-                   prior_literature=[found.literature_search], prior_assessments=[found.evidence_assessment])
-    assessment = result.reviews[-1].evidence_assessment
+    assessment = assess_selection(fresh, records, [found]).evidence_assessment
     change = next(item for item in assessment.obstacle_changes if item["id"] == "paper-odd")
     assert (change["from_status"], change["to_status"], change["change"]) == ("OPEN", "RESOLVED", "RESOLVED")
     assert assessment.comparisons[0]["supported"]
     assert found.model_dump() == frozen
     assert fresh.model_dump() == submitted
-    assert candidate.reviews == []
 
 
-@pytest.mark.parametrize("find_closed,previous_closed,current_closed,expected", [
+@pytest.mark.parametrize("first_closed,previous_closed,current_closed,expected", [
     (False, True, True, ("RESOLVED", "RESOLVED", "UNCHANGED")),
     (True, False, True, ("OPEN", "RESOLVED", "RESOLVED")),
     (False, True, False, ("RESOLVED", "OPEN", "REOPENED")),
 ])
-def test_newer_candidate_review_transition_overrides_frozen_find(find_closed, previous_closed, current_closed, expected):
-    found, records = review_with_obstacle(find_closed)
-    found.evidence_assessment = assess_sources(found.citations, found.literature_search, records)
-    previous, records = review_with_obstacle(previous_closed)
-    previous.evidence_assessment = assess_sources(previous.citations, previous.literature_search, records)
-    candidate = Candidate(id="candidate-example", claim="P(n)", proof="Proof",
-                          sha256=digest("P(n)\nProof"), source_iteration=0, reviews=[previous])
-    frozen = candidate.model_dump()
-    fresh, records = review_with_obstacle(current_closed)
-    result = audit(candidate, fresh, [{"phase": "VERIFY", "result": record} for record in records],
-                   prior_literature=[found.literature_search], prior_assessments=[found.evidence_assessment])
-    change = next(item for item in result.reviews[-1].evidence_assessment.obstacle_changes if item["id"] == "paper-odd")
+def test_newer_selection_transition_overrides_an_older_one(first_closed, previous_closed, current_closed, expected):
+    first, records = selected(first_closed)
+    first = assess_selection(first, records, [])
+    previous, records = selected(previous_closed)
+    previous = assess_selection(previous, records, [first])
+    frozen = [first.model_dump(), previous.model_dump()]
+    fresh, records = selected(current_closed)
+    result = assess_selection(fresh, records, [first, previous])
+    change = next(item for item in result.evidence_assessment.obstacle_changes if item["id"] == "paper-odd")
     assert (change["from_status"], change["to_status"], change["change"]) == expected
-    assert candidate.model_dump() == frozen
-    assert result.reviews[0] == previous
+    assert [first.model_dump(), previous.model_dump()] == frozen
 
 
 @pytest.mark.parametrize("baseline", [[], [EvidenceAssessment()], [EvidenceAssessment(
     obstacles=[{"id": "paper-odd", "status": "OPEN", "resolution_supported": False}],
 )]])
-def test_first_verify_with_empty_or_legacy_baseline_has_no_invented_prior_status(baseline):
-    fresh, records = review_with_obstacle(True)
-    candidate = Candidate(id="candidate-example", claim="P(n)", proof="Proof",
-                          sha256=digest("P(n)\nProof"), source_iteration=0)
-    result = audit(candidate, fresh, [{"phase": "VERIFY", "result": record} for record in records],
-                   prior_assessments=baseline)
-    change = result.reviews[-1].evidence_assessment.obstacle_changes[0]
+def test_first_assessment_with_empty_or_unassessed_baseline_has_no_invented_prior_status(baseline):
+    fresh, records = selected(True)
+    result = assess_sources(fresh.citations, fresh.literature_search, records, previous_assessments=baseline)
+    change = result.obstacle_changes[0]
     assert (change["from_status"], change["to_status"], change["change"]) == (None, "RESOLVED", "NEW")
 
 
-def test_find_baseline_never_replaces_current_verify_source_receipts():
-    found, records = review_with_obstacle(True)
-    found.evidence_assessment = assess_sources(found.citations, found.literature_search, records)
-    fresh, _ = review_with_obstacle(True)
-    candidate = Candidate(id="candidate-example", claim="P(n)", proof="Proof",
-                          sha256=digest("P(n)\nProof"), source_iteration=0)
-    result = audit(candidate, fresh, [], prior_literature=[found.literature_search],
-                   prior_assessments=[found.evidence_assessment])
-    assessment = result.reviews[-1].evidence_assessment
+def test_an_earlier_assessment_never_replaces_current_source_receipts():
+    found, records = selected(True)
+    found = assess_selection(found, records, [])
+    assert found.evidence_assessment.obstacles[0]["resolution_supported"]
+    fresh, _ = selected(True)
+    assessment = assess_selection(fresh, [], [found]).evidence_assessment
     change = next(item for item in assessment.obstacle_changes if item["id"] == "paper-odd")
     assert (change["from_status"], change["to_status"], change["change"]) == ("RESOLVED", "OPEN", "REOPENED")
     assert not assessment.supported
     assert not assessment.comparisons[0]["supported"]
-
-
-def test_structured_comparison_required_for_new_positive_novelty_assessment():
-    citations, search, records = inputs()
-    search.obstacles, search.unresolved, search.comparisons = [], [], []
-    result = assess_sources(citations, search, records)
-    assert assess_novelty("POTENTIALLY_NEW", result) == "UNKNOWN"
-    assert any("structured" in reason for reason in result.reasons)
-    assert result.obstacles[0]["source_url"] == URL
-    assert result.obstacles[0]["next_action"]
-
-
-def test_controller_discovered_comparison_gap_survives_later_citation_omission():
-    citations, search, records = inputs()
-    search.obstacles, search.unresolved, search.comparisons = [], [], []
-    review = Review(verdict="INCONCLUSIVE", truth_assessment="Unknown", proof_assessment="Not assessed",
-                    novelty="POTENTIALLY_NEW", citations=citations, literature_search=search)
-    candidate = Candidate(id="candidate-example", claim="P(n)", proof="Proof", sha256=digest("P(n)\nProof"), source_iteration=0)
-    first = audit(candidate, review, [{"phase": "VERIFY", "result": record} for record in records])
-    generated = first.reviews[-1].literature_search.obstacles[0]
-    assert generated.kind == "UNCLEAR_COMPARISON"
-    fresh = Review(verdict="INCONCLUSIVE", truth_assessment="Unknown", proof_assessment="Not assessed")
-    second = audit(first, fresh, [])
-    assert second.reviews[-1].literature_search.obstacles[0].id == generated.id
-    assert generated.id in second.reviews[-1].evidence_assessment.unresolved_obstacle_ids
 
 
 def source_only_inputs():
@@ -392,8 +358,10 @@ def test_exact_missing_excerpt_closes_from_new_receipt_without_changing_historic
     assert second.unresolved_obstacle_ids == []
     assert old.model_dump() == historical
     assert first.obstacles[0]["status"] == "OPEN"
-    # Access to an exact passage is not evidence of novelty.
-    assert assess_novelty("POTENTIALLY_NEW", second) == "UNKNOWN"
+    # Access to an exact passage is not evidence that the question is still open.
+    claimed = Problem(id="odd-case", title="Odd case", statement="For even n, P(n) holds.", status="OPEN",
+                      source_url=URL, citations=citations, literature_search=fresh)
+    assert assess_problem(claimed, records, previous_assessments=[first]).status == "UNKNOWN"
 
 
 @pytest.mark.parametrize("damage", ["other_excerpt", "other_locator", "other_version", "stale", "latest_failed", "omitted"])
@@ -493,22 +461,6 @@ def test_failed_comparison_is_persistent_and_closes_only_with_its_linked_checked
     assert first.comparisons[0]["relation"] == "UNKNOWN"
 
 
-def test_missing_structured_comparison_goal_can_be_closed_by_exact_linked_comparison():
-    citations, old, records = inputs()
-    old.obstacles, old.unresolved, old.comparisons = [], [], []
-    first = assess_sources(citations, old, records)
-    assert assess_novelty("POTENTIALLY_NEW", first, old) == "UNKNOWN"
-    generated = old.obstacles[0]
-    current_comparison = comparison()
-    current_comparison.obstacle_ids = [generated.id]
-    current = carry_literature(LiteratureSearch(
-        queries=old.queries, conclusion=old.conclusion, comparisons=[current_comparison],
-    ), [old])
-    second = assess_sources(citations, current, records, previous_assessments=[first])
-    assert assess_novelty("POTENTIALLY_NEW", second, current) == "POTENTIALLY_NEW"
-    assert second.obstacle_changes[0]["change"] == "RESOLVED"
-
-
 def test_generated_legacy_gap_can_be_closed_by_explicit_binding_without_erasing_text():
     citations, search, records = inputs()
     search.obstacles, search.comparisons = [], []
@@ -556,21 +508,22 @@ def test_a_new_unknown_comparison_does_not_keep_an_older_supported_resolution():
 
 def test_a_linked_comparison_of_another_source_cannot_close_the_registered_goal():
     citations, old, records = inputs()
-    old.obstacles, old.unresolved, old.comparisons = [], [], []
+    old.obstacles, old.unresolved = [], []
+    old.comparisons[0].relation = "UNKNOWN"
     first = assess_sources(citations, old, records)
-    assess_novelty("POTENTIALLY_NEW", first, old)
     generated = old.obstacles[0]
+    assert generated.kind == "UNCLEAR_COMPARISON" and generated.source_url == URL
     different = "https://example.org/different-paper"
     citations[0].url = different
     records[0]["url"] = records[0]["requested_url"] = different
     newer = comparison()
-    newer.source_url = different
+    newer.id, newer.source_url = "different-theorem", different
     newer.obstacle_ids = [generated.id]
     current = carry_literature(LiteratureSearch(
         queries=old.queries, conclusion=old.conclusion, comparisons=[newer],
     ), [old])
     second = assess_sources(citations, current, records, previous_assessments=[first])
-    assert second.comparisons[0]["supported"]
+    assert next(c for c in second.comparisons if c["id"] == "different-theorem")["supported"]
     assert generated.id in second.unresolved_obstacle_ids
 
 
@@ -599,22 +552,6 @@ def test_duplicate_generated_legacy_ids_do_not_get_supported_closure():
     assert generated.id in assessed.unresolved_obstacle_ids
 
 
-@pytest.mark.parametrize("observed_redirect", [True, False])
-def test_novelty_uses_same_checked_redirect_identity_as_obstacle_resolution(observed_redirect):
-    citations, search, records = inputs()
-    mirror = "https://example.org/current"
-    citations[0].url = mirror
-    records[0]["url"] = mirror
-    records[0]["requested_url"] = URL if observed_redirect else mirror
-    search.obstacles[0].evidence_urls = [mirror]
-    assessment = assess_sources(citations, search, records)
-    assert assess_novelty("POTENTIALLY_NEW", assessment, search) == (
-        "POTENTIALLY_NEW" if observed_redirect else "UNKNOWN"
-    )
-    if observed_redirect:
-        assert not assessment.unresolved_obstacle_ids
-
-
 def test_changed_redirect_destination_does_not_verify_a_previous_mirror_citation():
     citations, search, records = inputs()
     old_mirror, new_mirror = "https://example.org/version-1", "https://example.org/version-2"
@@ -626,4 +563,3 @@ def test_changed_redirect_destination_does_not_verify_a_previous_mirror_citation
     assert not result.checked_citations[0]["verified_excerpt"]
     assert "no longer resolves" in result.checked_citations[0]["reason"]
     assert not result.supported
-    assert assess_novelty("POTENTIALLY_NEW", result, search) == "UNKNOWN"

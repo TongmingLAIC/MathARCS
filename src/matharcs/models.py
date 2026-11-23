@@ -1,7 +1,7 @@
 """Stable public model exports; definitions are organized by domain responsibility."""
 
 from matharcs.domain.common import (
-    Action,
+    TEAM_WORKFLOWS,
     Level,
     Model,
     OpenStatus,
@@ -11,6 +11,7 @@ from matharcs.domain.common import (
     digest,
     now,
     uid,
+    validation_summary,
 )
 from matharcs.domain.literature import (
     Citation,
@@ -29,25 +30,17 @@ from matharcs.domain.problem import Problem, StatementRisk
 from matharcs.domain.proof import (
     Candidate,
     CandidateInput,
-    FormalCheckRequest,
-    ProofCheck,
-    ProofCoverage,
-    ProofStep,
-    Review,
+    FormalFile,
+    FormalizationInput,
+    FormalSubmission,
     StatementAlignment,
 )
-from matharcs.domain.protocol import AgentResponse, MemoryItem, NativeCheckpoint, ToolCall
-from matharcs.domain.provenance import (
-    DiscoveryContext,
-    DiscoveryFile,
-    ReviewEvidence,
-    ReviewProvenance,
-    ReviewSource,
-)
-from matharcs.domain.run import Run
+from matharcs.domain.protocol import NativeCheckpoint
+from matharcs.domain.provenance import DiscoveryContext, DiscoveryFile, FormalizationSource
+from matharcs.domain.run import INTERFACE_VERSION, Run
 from matharcs.domain.session import (
-    NativeFinalization,
     NativeSession,
+    SolveCampaign,
     SolveGroup,
     SolveTeam,
     SolveWorker,
@@ -58,13 +51,14 @@ __all__ = [
     "now",
     "uid",
     "digest",
+    "validation_summary",
     "Model",
     "Phase",
     "Workflow",
+    "TEAM_WORKFLOWS",
     "State",
     "OpenStatus",
     "Level",
-    "Action",
     "Reference",
     "Citation",
     "LiteratureObstacle",
@@ -73,31 +67,25 @@ __all__ = [
     "EvidenceAssessment",
     "StatementRisk",
     "Problem",
-    "MemoryItem",
-    "ToolCall",
     "CandidateInput",
-    "ProofCheck",
-    "ProofStep",
-    "StatementAlignment",
-    "ProofCoverage",
-    "FormalCheckRequest",
-    "Review",
-    "AgentResponse",
     "Candidate",
+    "StatementAlignment",
+    "FormalizationInput",
+    "FormalFile",
+    "FormalSubmission",
     "Usage",
     "NativeCheckpoint",
-    "NativeFinalization",
     "SolveGroup",
     "SolveWorker",
+    "SolveCampaign",
     "SolveTeam",
     "NativeSession",
-    "ReviewSource",
-    "ReviewEvidence",
     "DiscoveryFile",
     "DiscoveryContext",
-    "ReviewProvenance",
+    "FormalizationSource",
     "OrganizationContext",
     "OrganizationDocument",
     "OrganizationReport",
+    "INTERFACE_VERSION",
     "Run",
 ]

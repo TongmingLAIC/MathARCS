@@ -26,11 +26,12 @@ class CoordinationUpdate(Model):
     previous_assessment: str = Field(min_length=1, max_length=3000)
 
 
+def _settings(run):
+    return run.config.get(str(run.workflow), {})
+
+
 def enabled(run):
-    settings = run.config.get("solve", {})
-    return bool(settings.get("adaptive_coordination", False)
-                and settings.get("parallel_agents")
-                and settings.get("coordination", "allocation") == "supervised")
+    return bool(_settings(run).get("adaptive_coordination", False))
 
 
 def history(run):
@@ -39,7 +40,7 @@ def history(run):
 
 
 def defaults(run):
-    return CoordinationPolicy(review_interval_seconds=run.config.get("solve", {}).get(
+    return CoordinationPolicy(review_interval_seconds=_settings(run).get(
         "board_review_interval_seconds", 300))
 
 

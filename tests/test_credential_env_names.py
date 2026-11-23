@@ -8,47 +8,65 @@ import tomllib
 import pytest
 import yaml
 
-from matharcs.config import AgentSlot, BackendConfig, ChatConfig, Config, load_config
-from matharcs.models import State, Workflow
-from matharcs.providers.agent_roster import AgentRoster, AgentRosterStore
-from matharcs.providers.base import BackendResult, BackendStatus, WorkBackend
+from matharcs.config import Agent, BackendConfig, ChatConfig, Config, load_config
+from matharcs.models import Problem, State, Workflow
+from matharcs.providers.base import BackendResult, BackendStatus
 from matharcs.providers.codex import NativeWorkBackend
 from matharcs.providers.credentials import known_credential_env_names
-from matharcs.providers.demo import demo_problem
+from matharcs.providers.pool import AgentPool, AgentRoster, AgentRosterStore
 from matharcs.providers.registry import research_backend
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.solve.attempts import bounded_backend
-from matharcs.web.agent_roster import AgentConnections
+from matharcs.web.pool import AgentConnections
 from matharcs.web.service import WebService
 
 
 @pytest.fixture
 def saved_connections(tmp_path, monkeypatch):
-    roster = AgentRoster(slots=[
-        AgentSlot(id="inactive-codex", backend=BackendConfig(
+    roster = AgentRoster(agents=[
+        Agent(id="inactive-codex", backend=BackendConfig(
             codex_auth="api_key", codex_api_key_env="SAVED_CODEX_CREDENTIAL")),
-        AgentSlot(id="inactive-responses", backend=BackendConfig(
+        Agent(id="inactive-responses", backend=BackendConfig(
             mode="chat", chat=ChatConfig(api_key_env="SAVED_RESPONSES_CREDENTIAL"))),
     ])
     AgentRosterStore(tmp_path).save(roster)
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({
         "backend": {"chat": {"api_key_env": "MAIN_RESPONSES_CREDENTIAL"}},
+        "agents": [
+            {"id": "pool-codex", "backend": {
+                "codex_auth": "api_key", "codex_api_key_env": "CONFIG_AGENT_CREDENTIAL"}},
+            {"id": "pool-responses", "backend": {
+                "mode": "chat", "chat": {"api_key_env": "CONFIG_AGENT_RESPONSES_CREDENTIAL"}}},
+        ],
         "model_providers": {"other": {"label": "Other", "chat": {
             "api_key_env": "PROVIDER_CREDENTIAL", "base_url": "https://example.invalid/v1",
             "tools": [],
         }}},
         "solve": {"parallel_agents": 1, "agent_slots": [{"id": "unused", "backend": {
             "codex_auth": "api_key", "codex_api_key_env": "CONFIG_SLOT_CREDENTIAL",
-        }}]},
+        }}], "supervisor_backend": {
+            "mode": "chat", "chat": {"api_key_env": "SOLVE_SUPERVISOR_CREDENTIAL"}}},
+        "formalize": {"parallel_agents": 1, "agent_slots": [{"id": "prover", "backend": {
+            "codex_auth": "api_key", "codex_api_key_env": "FORMALIZE_SEAT_CREDENTIAL",
+        }}], "supervisor_backend": {
+            "codex_auth": "api_key", "codex_api_key_env": "FORMALIZE_SUPERVISOR_CREDENTIAL"}},
     }))
     names = {
         "SAVED_CODEX_CREDENTIAL", "SAVED_RESPONSES_CREDENTIAL", "MAIN_RESPONSES_CREDENTIAL",
         "PROVIDER_CREDENTIAL", "CONFIG_SLOT_CREDENTIAL", "OWN_CREDENTIAL",
+        "CONFIG_AGENT_CREDENTIAL", "CONFIG_AGENT_RESPONSES_CREDENTIAL",
+        "SOLVE_SUPERVISOR_CREDENTIAL", "FORMALIZE_SEAT_CREDENTIAL",
+        "FORMALIZE_SUPERVISOR_CREDENTIAL",
     }
     for name in names:
         monkeypatch.setenv(name, "synthetic-secret-for-" + name)
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.invalid:8080")
     return names
+
+
+def problem():
+    return Problem(id="odd-sum", title="Sum of the first n odd integers",
+                   statement="For every integer n ≥ 0, ∑_{k=1}^n (2k−1) = n².")
 
 
 def assert_isolated(backend, names, auth):
@@ -117,16 +135,17 @@ else:
     assert any("login" in probe["args"] for probe in probes) == (auth == "chatgpt")
 
 
-def alternate_config(tmp_path, monkeypatch, auth="chatgpt", execution="native"):
+def alternate_config(tmp_path, monkeypatch, auth="chatgpt"):
     path = tmp_path / "alternate.yaml"
     path.write_text(yaml.safe_dump({
-        "backend": {"codex_auth": auth, "codex_api_key_env": "OWN_CREDENTIAL",
-                    "execution": execution},
+        "backend": {"codex_auth": auth, "codex_api_key_env": "OWN_CREDENTIAL"},
         "model_providers": {"unused": {"label": "Unused", "chat": {
             "base_url": "https://unused.example.invalid/v1", "tools": [],
             "api_key_env": "ALTERNATE_ONLY_CREDENTIAL",
         }}},
-        "budget": {"max_iterations": 1, "finalize_minutes": 0},
+        # A Formalize task is refused on a machine without Lean unless drafts are allowed.
+        "formalize": {"lean": {"required": False}},
+        "budget": {"max_iterations": 1},
     }))
     monkeypatch.setenv("ALTERNATE_ONLY_CREDENTIAL", "synthetic-alternate-secret")
     return load_config(tmp_path, path)
@@ -142,14 +161,12 @@ def test_full_config_factory_and_solve_receive_explicit_config_keys(
     assert_isolated(bounded_backend(config, Orchestrator(store)), names, "chatgpt")
 
 
-@pytest.mark.parametrize("execution,workflow", [
-    ("native", Workflow.FIND), ("native", Workflow.SOLVE), ("structured", Workflow.PIPELINE),
-])
+@pytest.mark.parametrize("workflow", [Workflow.FIND, Workflow.SOLVE, Workflow.FORMALIZE])
 @pytest.mark.parametrize("auth", ["chatgpt", "api_key"])
 def test_runtime_carries_explicit_configuration_into_actual_backend(
-    store, saved_connections, monkeypatch, execution, workflow, auth,
+    store, saved_connections, monkeypatch, workflow, auth,
 ):
-    config = alternate_config(store.root, monkeypatch, auth, execution)
+    config = alternate_config(store.root, monkeypatch, auth)
     observed = []
 
     def inspect(backend, *args, **kwargs):
@@ -158,16 +175,22 @@ def test_runtime_carries_explicit_configuration_into_actual_backend(
         ))
         return BackendResult(BackendStatus.INTERRUPTED, error="Scripted interruption")
 
-    if execution == "native":
-        monkeypatch.setattr(NativeWorkBackend, "invoke_native", inspect)
-    else:
-        monkeypatch.setattr(WorkBackend, "invoke", inspect)
+    monkeypatch.setattr(NativeWorkBackend, "invoke_native", inspect)
     engine = Orchestrator(store)
-    run = engine.create(config, None if workflow == Workflow.FIND else demo_problem(), workflow=workflow)
+    run = engine.create(config, None if workflow == Workflow.FIND else problem(), workflow=workflow)
     result = engine.drive(run.id)
     assert result.state == State.PAUSED
     assert len(observed) == 1
-    assert not result.config["solve"]["agent_slots"]
+    # Reading exclusions selects no saved route: the task runs the explicit configuration's
+    # own default agent, and a team is that agent alone.
+    pinned = [(name, seat) for name in ("solve", "formalize")
+              for seat in result.config[name]["agent_slots"]]
+    assert [(name, seat["id"], seat["agent"]) for name, seat in pinned] == (
+        [(workflow.value, "default", "default")] if workflow.team else []
+    )
+    assert not result.config["agents"] and result.config["solve"]["supervisor_backend"] is None
+    for route in [result.config["backend"], *(seat["backend"] for _, seat in pinned)]:
+        assert (route["codex_auth"], route["codex_api_key_env"]) == (auth, "OWN_CREDENTIAL")
 
 
 def test_web_explicit_config_account_and_api_preflight_share_exclusions(
@@ -182,8 +205,42 @@ def test_web_explicit_config_account_and_api_preflight_share_exclusions(
         assert_isolated(backend, saved_connections | {"ALTERNATE_ONLY_CREDENTIAL"}, "api_key"),
     ))
     settings = config.backend.model_copy(update={"codex_auth": "api_key"})
-    connections.ensure_codex_api(settings, config)
+    assert connections.readiness(settings, config) is None
     assert len(observed) == 1
+
+
+def test_every_declared_connection_names_its_key_variable(tmp_path, saved_connections):
+    # The default agent, pool agents of config.yaml and of the browser's pool file, provider
+    # profiles, and the seats and supervisors a 0.1 config.yaml defined inline for both team
+    # workflows, which are read as pool agents too.
+    assert AgentPool.load(tmp_path, load_config(tmp_path)).ids() == [
+        "default", "pool-codex", "pool-responses", "unused", "solve-supervisor", "prover",
+        "formalize-supervisor", "inactive-codex", "inactive-responses",
+    ]
+    assert saved_connections - {"OWN_CREDENTIAL"} <= known_credential_env_names(tmp_path)
+    assert "OWN_CREDENTIAL" not in known_credential_env_names(tmp_path)
+    explicit = Config(agents=[Agent(id="explicit", backend=BackendConfig(
+        codex_auth="api_key", codex_api_key_env="OWN_CREDENTIAL"))])
+    assert "OWN_CREDENTIAL" in known_credential_env_names(tmp_path, explicit)
+
+
+def test_pool_file_of_an_earlier_version_still_names_its_key_variables(tmp_path):
+    # MathARCS 0.1 stored the browser's entries as Solve "slots".
+    path = tmp_path / ".matharcs" / "agents.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"slots": [
+        {"id": "old-codex", "backend": {
+            "codex_auth": "api_key", "codex_api_key_env": "LEGACY_CODEX_CREDENTIAL"}},
+        {"id": "old-responses", "backend": {
+            "mode": "chat", "chat": {"api_key_env": "LEGACY_RESPONSES_CREDENTIAL"}}},
+    ]}))
+    names = known_credential_env_names(tmp_path)
+    assert {"LEGACY_CODEX_CREDENTIAL", "LEGACY_RESPONSES_CREDENTIAL"} <= names
+    assert [agent.id for agent in AgentRosterStore(tmp_path).load().agents] == [
+        "old-codex", "old-responses",
+    ]
+    backend = NativeWorkBackend(BackendConfig(), tmp_path)
+    assert {"LEGACY_CODEX_CREDENTIAL", "LEGACY_RESPONSES_CREDENTIAL"} <= backend.identity.credential_env_names()
 
 
 @pytest.mark.parametrize("bad", ["api_key_env: [private-sensitive-text", "codex_api_key_env: secret-value-not-name"])

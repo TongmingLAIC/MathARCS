@@ -3,11 +3,11 @@
 import pytest
 
 from matharcs.config import Config
+from matharcs.find.literature import snapshot
+from matharcs.find.matching import excerpt_match
+from matharcs.find.policy import normalized
 from matharcs.models import digest
 from matharcs.tooling.sources import WebTools
-from matharcs.verify.literature import snapshot
-from matharcs.verify.matching import excerpt_match
-from matharcs.verify.policy import normalized
 
 
 @pytest.mark.parametrize(("text", "quote"), [
@@ -58,7 +58,7 @@ def test_pdf_receipt_records_match_mode_only_after_independent_source_parse(tmp_
     web = WebTools(tmp_path, Config().tools)
     monkeypatch.setattr(web, "download", lambda *a, **k: (
         b"%PDF-test", "https://example.org/paper.pdf", "application/pdf"))
-    monkeypatch.setattr("matharcs.verify.literature.python_exec", lambda *a, **k: {
+    monkeypatch.setattr("matharcs.find.literature.python_exec", lambda *a, **k: {
         "status": "OK", "stdout": text})
     result = snapshot(web, "https://example.org/paper.pdf", [quote, "p ⩽q + 1"], tmp_path)
     expected = digest(normalized(quote))

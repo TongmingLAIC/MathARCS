@@ -69,17 +69,28 @@ def test_codex_catalog_failures_close_only_the_catalog_rpc(tmp_path, pages):
     assert all(call[0] == "model/list" for call in rpc.calls)
 
 
-@pytest.mark.parametrize("payload", [
+PAYLOADS = [
     {"workflow": "find", "query": "small problems"},
     {"workflow": "solve", "statement": "A synthetic mathematical question"},
-    {"workflow": "verify", "statement": "A synthetic mathematical question", "proof": "A synthetic proof"},
-])
-def test_models_route_and_selection_are_private_and_reach_run(tmp_path, monkeypatch, payload):
+    {"workflow": "formalize", "statement": "A synthetic mathematical question", "proof": "A synthetic proof"},
+]
+
+
+def configured(tmp_path, **settings):
     config = Config()
     config.backend.model = "configured-model"
     config.backend.reasoning_effort = "high"
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.safe_dump(config.model_dump(mode="json")))
+    # Starting a Formalize task must not depend on this machine providing Lean.
+    config.formalize.lean.required = False
+    document = {**config.model_dump(mode="json"), **settings}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(Config.model_validate(document).model_dump(mode="json")))
+    return path
+
+
+@pytest.mark.parametrize("payload", PAYLOADS)
+def test_models_route_and_selection_are_private_and_reach_run(tmp_path, monkeypatch, payload):
+    config_path = configured(tmp_path)
     before = config_path.read_bytes()
     service = WebService(tmp_path)
     launched = []
@@ -95,19 +106,139 @@ def test_models_route_and_selection_are_private_and_reach_run(tmp_path, monkeypa
         assert data["models"][0]["reasoning_efforts"] == ["high", "max"]
         assert "secret-account-detail" not in response.text
         assert "secret-provider-token" not in response.text
-        invalid = client.post("/api/runs", json={**payload,
-            "options": {"provider": "codex", "model": "gpt-6-astra", "reasoning_effort": "unsupported"}})
-        assert invalid.status_code == 400, invalid.text
-        assert not launched and not service.store.list_runs()
-        response = client.post("/api/runs", json={**payload,
-            "options": {"provider": "codex", "model": "gpt-6-astra", "reasoning_effort": "max"}})
+        # The one-run selection is part of the request itself; connections never are.
+        for invalid in ({"model": ""}, {"model": "m" * 201}, {"reasoning_effort": ""},
+                        {"options": {"provider": "codex", "model": "gpt-6-astra", "reasoning_effort": "max"}},
+                        {"options": {"model": "gpt-6-astra"}}, {"provider": "codex"}):
+            refused = client.post("/api/runs", json={**payload, **invalid})
+            assert refused.status_code == 400, refused.text
+        assert not launched and not service.store.list_runs() and not service.store.list_problems()
+        response = client.post("/api/runs", json={
+            **payload, "model": "gpt-6-astra", "reasoning_effort": "max"})
         assert response.status_code == 202, response.text
         run = service.store.load(response.json()["id"])
         assert run.config["backend"]["model"] == "gpt-6-astra"
         assert run.config["backend"]["reasoning_effort"] == "max"
         assert run.mode == "codex"
+        settings = response.json()["settings"]["team"]
+        selected = settings["seats"] if run.workflow.team else [settings]
+        assert [(item["model"], item["reasoning_effort"]) for item in selected] == [("gpt-6-astra", "max")]
+        if run.workflow.team:
+            seats = run.config[run.workflow.value]["agent_slots"]
+            assert [(seat["backend"]["model"], seat["backend"]["reasoning_effort"]) for seat in seats] == [
+                ("gpt-6-astra", "max")]
         assert len(launched) == 1
     assert config_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("payload", PAYLOADS)
+def test_a_fresh_catalog_refuses_an_effort_its_model_does_not_offer(tmp_path, monkeypatch, payload):
+    configured(tmp_path)
+    service = WebService(tmp_path)
+    launched = []
+    monkeypatch.setattr(service.jobs, "launch", lambda *args, **kwargs: launched.append(args))
+    monkeypatch.setattr("matharcs.web.server.codex_models", lambda *args: CATALOG)
+    body = {**payload, "model": "gpt-6-astra", "reasoning_effort": "low"}
+    with serving(service, account_status=SIGNED_IN) as (client, server):
+        client.headers["X-MathARCS-Token"] = server.csrf_token
+        assert client.get("/api/models?provider=codex&refresh=1").status_code == 200
+        refused = client.post("/api/runs", json=body)
+        assert refused.status_code == 400, refused.text
+        assert "does not support this reasoning effort" in refused.json()["error"]
+        assert not launched and not service.store.list_runs() and not service.store.list_problems()
+        # Without catalog knowledge nothing is fetched to decide: the provider has the last word.
+        server.catalog.clear()
+        assert client.post("/api/runs", json=body).status_code == 202
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize("payload", PAYLOADS)
+def test_model_selection_applies_to_every_selected_agent_and_resets_a_stale_effort(tmp_path, monkeypatch, payload):
+    monkeypatch.setenv("OTHER_AGENT_KEY", "test-only-key")
+    configured(tmp_path, agents=[
+        {"id": "second", "backend": {"mode": "codex", "model": "second-model", "reasoning_effort": "low"}},
+        {"id": "reviewer", "backend": {"mode": "chat", "model": "review-model", "reasoning_effort": "medium",
+                                       "chat": {"api_key_env": "OTHER_AGENT_KEY", "reasoning_mode": "pro"}}},
+    ])
+    service = WebService(tmp_path)
+    monkeypatch.setattr(service.jobs, "launch", lambda *args, **kwargs: None)
+    team = payload["workflow"] in {"solve", "formalize"}
+    choice = {"team": {"agents": ["default", "second"], "supervisor": "reviewer"}} if team else {"agent": "second"}
+    with serving(service, account_status=SIGNED_IN) as (client, server):
+        client.headers["X-MathARCS-Token"] = server.csrf_token
+        # A new model drops the effort saved for the old one instead of sending an unsupported pair.
+        response = client.post("/api/runs", json={**payload, **choice, "model": "one-run-model"})
+        assert response.status_code == 202, response.text
+        run = service.store.load(response.json()["id"])
+        routes = [run.config["backend"]]
+        if team:
+            settings = run.config[payload["workflow"]]
+            routes = [seat["backend"] for seat in settings["agent_slots"]] + [settings["supervisor_backend"]]
+            assert len(routes) == 3 and routes[0] == run.config["backend"]
+            assert routes[2]["chat"]["reasoning_mode"] is None
+        assert [(route["model"], route["reasoning_effort"]) for route in routes] == [("one-run-model", None)] * len(routes)
+        # An effort alone keeps each agent's own model.
+        response = client.post("/api/runs", json={**payload, **choice, "reasoning_effort": "xhigh"})
+        assert response.status_code == 202, response.text
+        run = service.store.load(response.json()["id"])
+        routes = [run.config["backend"]]
+        expected = [("second-model", "xhigh")]
+        if team:
+            settings = run.config[payload["workflow"]]
+            routes = [seat["backend"] for seat in settings["agent_slots"]] + [settings["supervisor_backend"]]
+            expected = [("configured-model", "xhigh"), ("second-model", "xhigh"), ("review-model", "xhigh")]
+            assert routes[2]["chat"]["reasoning_mode"] == "pro"
+        assert [(route["model"], route["reasoning_effort"]) for route in routes] == expected
+    # The pool entries themselves are untouched by one-run selections.
+    saved = {agent.id: agent.backend for agent in service.config().agents}
+    assert (saved["second"].model, saved["second"].reasoning_effort) == ("second-model", "low")
+    assert service.config().backend.model == "configured-model"
+
+
+LAB = {"label": "Lab", "reasoning_modes": ["standard"],
+       "chat": {"base_url": "https://lab.example.invalid/v1", "api_key_env": "LAB_API_KEY", "tools": []},
+       "models": [{"id": "lab-model", "reasoning_efforts": ["low"]}]}
+
+
+def lab_agent(effort):
+    return {"id": "lab", "backend": {"provider": "lab", "model": "lab-model", "reasoning_effort": effort}}
+
+
+def test_pool_agent_must_respect_its_providers_declared_efforts(tmp_path, monkeypatch):
+    monkeypatch.setenv("LAB_API_KEY", "test-only-key")
+    configured(tmp_path, model_providers={"lab": LAB}, agents=[lab_agent("high")])
+    service = WebService(tmp_path)
+    monkeypatch.setattr(service.jobs, "launch", lambda *args, **kwargs: pytest.fail("Must not launch"))
+    with serving(service, account_status=SIGNED_IN) as (client, server):
+        response = client.post("/api/runs", json={"workflow": "find", "agent": "lab"},
+                               headers={"X-MathARCS-Token": server.csrf_token})
+        assert response.status_code == 400
+        assert "does not support this reasoning effort" in response.json()["error"]
+    assert not service.store.list_runs()
+
+
+@pytest.mark.parametrize("workflow", ["find", "solve"])
+def test_one_run_effort_must_respect_the_providers_declared_efforts(tmp_path, monkeypatch, workflow):
+    monkeypatch.setenv("LAB_API_KEY", "test-only-key")
+    configured(tmp_path, model_providers={"lab": LAB}, agents=[lab_agent("low")])
+    service = WebService(tmp_path)
+    launched = []
+    monkeypatch.setattr(service.jobs, "launch", lambda *args, **kwargs: launched.append(args))
+    body = {"workflow": "find", "agent": "lab"}
+    if workflow == "solve":
+        # Both as a seat and as the dedicated supervisor.
+        body = {"workflow": "solve", "statement": "Do not persist",
+                "team": {"agents": ["default"], "supervisor": "lab"}}
+    with serving(service, account_status=SIGNED_IN) as (client, server):
+        headers = {"X-MathARCS-Token": server.csrf_token}
+        # A one-run override is held to the same declared capabilities as the pool entry.
+        response = client.post("/api/runs", json={**body, "reasoning_effort": "high"}, headers=headers)
+        assert response.status_code == 400, response.text
+        assert "does not support this reasoning effort" in response.json()["error"]
+        assert not launched and not service.store.list_runs() and not service.store.list_problems()
+        accepted = client.post("/api/runs", json={**body, "reasoning_effort": "low"}, headers=headers)
+        assert accepted.status_code == 202, accepted.text
+    assert len(launched) == len(service.store.list_runs()) == 1
 
 
 @pytest.mark.parametrize("action", ["login", "cancel", "switch", "logout"])
@@ -116,16 +247,36 @@ def test_account_actions_invalidate_model_catalog(tmp_path, monkeypatch, action)
     calls = []
     monkeypatch.setattr("matharcs.web.server.codex_models", lambda *args: calls.append(1) or CATALOG)
     with serving(service, account_status=SIGNED_IN) as (client, server):
-        method = "start" if action == "login" else action
-        monkeypatch.setattr(server.account, method, lambda: SIGNED_IN)
         client.headers["X-MathARCS-Token"] = client.get("/api/bootstrap").json()["csrf_token"]
         assert client.get("/api/models").status_code == 200
         assert client.get("/api/models").status_code == 200
         assert len(calls) == 1
         body = {"confirm_account_change": True} if action in {"switch", "logout"} else {}
-        assert client.post(f"/api/account/{action}", json=body).status_code == 200
+        # The catalog is read with the workspace's own login: the built-in `default` agent.
+        assert client.post(f"/api/agents/default/account/{action}", json=body).status_code == 200
+        account, = server.agents.accounts.values()
+        assert account.profile is None and account.calls == [action]
         assert client.get("/api/models").status_code == 200
         assert len(calls) == 2
+
+
+def test_saving_the_agent_pool_invalidates_model_catalog(tmp_path, monkeypatch):
+    service = WebService(tmp_path)
+    calls = []
+    monkeypatch.setattr("matharcs.web.server.codex_models", lambda *args: calls.append(args) or CATALOG)
+    with serving(service, account_status=SIGNED_IN) as (client, server):
+        client.headers["X-MathARCS-Token"] = server.csrf_token
+        assert client.get("/api/models").status_code == 200
+        assert client.get("/api/models").status_code == 200
+        assert len(calls) == 1
+        saved = client.post("/api/agents", json={"agents": [{
+            "id": "api", "backend": {"mode": "chat", "model": "api-model",
+                                     "chat": {"api_key_env": "POOL_AGENT_KEY"}}}]})
+        assert saved.status_code == 200, saved.text
+        assert client.get("/api/models").status_code == 200
+        assert len(calls) == 2
+        # Catalog subprocesses never receive a key another pool agent names.
+        assert "POOL_AGENT_KEY" not in calls[0][2] and "POOL_AGENT_KEY" in calls[1][2]
 
 
 def test_catalog_local_origin_and_query_validation(tmp_path, monkeypatch):

@@ -3,186 +3,38 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
-  <title>MathARCS · Research workspace</title>
+  <title>MathARCS</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css">
-  <script src="/research-details.js" defer></script>
-  <script src="/history.js" defer></script>
-  <script src="/outcomes.js" defer></script>
-  <script src="/dom.js" defer></script>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/core.js" defer></script>
   <script src="/i18n.js" defer></script>
-  <script src="/model-selector.js" defer></script>
-  <script src="/account-panel.js" defer></script>
-  <script src="/solve-board.js" defer></script>
-  <script src="/solve-teams.js" defer></script>
-  <script src="/agent-slots.js" defer></script>
+  <script src="/views.js" defer></script>
+  <script src="/run-view.js" defer></script>
+  <script src="/pool-view.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <main>
-    <header class="topbar">
-      <a class="brand" href="/" aria-label="MathARCS home"><img src="/mark.svg" alt=""><span>MathARCS</span></a>
-      <div class="topbar-tools"><a href="/agents" class="text-button" data-i18n="agentConfiguration">Agent setup</a><div class="local-status"><span class="dot" aria-hidden="true"></span><span id="connection" role="status" data-i18n="connecting">Connecting…</span></div><button id="language" class="text-button" type="button">中文</button></div>
-    </header>
-    <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-intro">
-        <p class="eyebrow" data-i18n="eyebrow">COLLABORATIVE MATHEMATICAL RESEARCH</p>
-        <h1 id="hero-title" data-i18n="heroTitle">Explore. Prove. Verify.</h1>
-        <p class="hero-copy" data-i18n="heroCopy">Coordinate research agents, share evidence, and check formal proofs.</p>
-      </div>
-    <div class="stats" aria-label="Workspace statistics">
-      <div><span data-i18n="totalRuns">Research runs</span><strong id="count-runs">0</strong></div>
-      <div><span data-i18n="activeRuns">Running now</span><strong id="count-active">0</strong></div>
-      <div><span data-i18n="savedProblems">Saved problems</span><strong id="count-problems">0</strong></div>
-      <div><span data-i18n="candidates">Candidate proofs</span><strong id="count-candidates">0</strong></div>
-    </div>
-    </section>
-    <div id="global-error" class="notice error" role="alert" hidden></div>
-    <div class="workspace-grid">
-    <details id="account-panel" class="account-panel">
-      <summary class="account-summary"><span class="account-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="8" r="3.25"/><path d="M5.5 20v-2a6.5 6.5 0 0 1 13 0v2"/></svg></span><span class="account-identity"><strong id="account-title" data-i18n="accountTitle">MathARCS account</strong><span id="account-status" role="status" aria-live="polite">Checking account…</span></span></summary>
-      <div class="account-body">
-        <div id="account-resume-context" hidden><p class="field-hint" data-i18n="resumeAccountContext">Managing the saved task's ChatGPT login. New task settings stay unchanged.</p><button id="account-follow-selection" type="button" class="text-button" data-i18n="accountFollowSelection">Back to new task connection</button></div>
-        <div class="account-header"><p id="account-details" class="account-details" hidden></p><div class="account-actions"><button id="account-login" type="button" class="secondary" data-i18n="accountSignIn" disabled>Sign in with ChatGPT</button><button id="account-switch" type="button" class="secondary" data-i18n="accountSwitch" hidden>Switch account</button><button id="account-logout" type="button" class="text-button danger" data-i18n="accountSignOut" hidden>Sign out</button><button id="account-refresh" type="button" class="text-button" data-i18n="accountRefresh">Refresh status</button></div></div>
-        <div id="account-pending" class="account-pending" hidden>
-          <div><p data-i18n="accountInstructions">Open the official sign-in page and enter this one-time code.</p><a id="account-link" class="secondary account-link" target="_blank" rel="noopener noreferrer" data-i18n="accountOpen">Continue at OpenAI ↗</a></div>
-          <div class="account-code-group"><span class="field-hint" data-i18n="accountCode">One-time code</span><div><code id="account-code"></code><button id="account-copy" type="button" class="text-button" data-i18n="accountCopy">Copy</button></div><button id="account-cancel" type="button" class="text-button" data-i18n="accountCancel">Cancel sign-in</button></div>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#/new" aria-label="MathARCS">
+        <img src="/mark.svg" alt="">
+        <div><strong>MathARCS</strong><span id="tagline"></span></div>
+      </a>
+      <nav class="nav" id="nav" aria-label="Sections"></nav>
+      <div class="sidebar-foot">
+        <div class="status-line"><span id="connection-dot" class="dot"></span><span id="connection" role="status"></span></div>
+        <div class="foot-tools">
+          <button id="language" class="btn sm" type="button"></button>
+          <button id="theme" class="btn sm" type="button"></button>
         </div>
-        <p id="account-error" class="notice error" role="alert" hidden></p>
-        <p id="account-note" class="account-note" data-i18n="accountNote">This workspace has its own login. Switching or signing out leaves your local Codex CLI / IDE login unchanged. You may use the same ChatGPT account; its usage limits still apply across sessions. API-key authentication uses API billing.</p>
+        <div class="hint" id="version"></div>
       </div>
-    </details>
-      <section class="panel composer" id="composer">
-        <div class="segmented" aria-label="Choose workflow">
-          <button type="button" data-workflow="find" class="selected"><span class="step-number" aria-hidden="true">01</span><span data-i18n="stageFind">Find</span></button>
-          <button type="button" data-workflow="solve"><span class="step-number" aria-hidden="true">02</span><span data-i18n="stageSolve">Solve</span></button>
-          <button type="button" data-workflow="verify"><span class="step-number" aria-hidden="true">03</span><span data-i18n="stageVerify">Verify</span></button>
-          <button type="button" data-workflow="organize"><span class="step-number" aria-hidden="true">04</span><span data-i18n="stageOrganize">Organize</span></button>
-        </div>
-        <div class="section-heading"><h2 id="form-title">Find problems</h2><span id="form-number" hidden>01</span></div>
-        <p class="section-copy" id="form-description"></p>
-        <form id="task-form">
-          <div id="find-fields">
-            <label for="query" data-i18n="criteria">What kind of problem?</label>
-            <textarea id="query" rows="3" maxlength="30000" data-placeholder="criteriaPlaceholder"></textarea>
-          </div>
-          <div id="verify-fields" hidden>
-            <label for="verify-mode" data-i18n="reviewInput">What would you like to review?</label>
-            <select id="verify-mode"><option value="saved" data-i18n="savedCandidate">Latest candidate from a saved run</option><option value="proof" data-i18n="pasteProof">A proof I provide</option></select>
-            <div id="saved-review">
-              <label for="from-run" data-i18n="sourceRun">Run with a candidate</label><select id="from-run"></select>
-              <p class="field-hint" data-i18n="separateReview">The reviewer starts a separate session with the displayed candidate, its references, and any source files you select.</p>
-              <button id="source-refresh" class="text-button" type="button" data-i18n="sourceRefresh">Refresh source</button>
-              <p class="field-hint" data-i18n="sourceRefreshHint">Refresh loads the latest candidate and clears the file selection. Background updates never change the candidate shown here.</p>
-              <p id="source-status" class="notice" role="status" hidden></p>
-              <div id="source-preview" hidden>
-                <p id="source-candidate" class="source-binding"></p>
-                <p id="source-claim" class="problem-preview"></p>
-                <fieldset id="source-files"><legend data-i18n="sourceFiles">Attach proof source files · optional</legend><p class="field-hint" data-i18n="sourceFilesHint">Select the files needed to reproduce the proof. No files are attached by default. The reviewer must recheck these untrusted inputs; attaching them does not raise the proof level.</p><div id="source-file-list"></div></fieldset>
-                <p id="source-files-truncated" class="field-hint" data-i18n="leanFilesTruncated" hidden>Only part of the file list is shown. The remaining files stay in the local run directory.</p>
-                <p id="source-file-selection" class="field-hint" aria-live="polite"></p>
-                <p class="field-hint" data-i18n="sourceLimits">Up to 20 files, 1,000,000 bytes each and 2,000,000 bytes in total. Chat accepts at most 128,000 bytes in total as inline text.</p>
-                <p id="source-attachment-support" class="notice" hidden></p>
-                <p class="field-hint" data-i18n="sourceCapturedHint">Files are copied and hashed when the review starts. The captured manifest appears in Results; later source changes do not change that snapshot.</p>
-              </div>
-            </div>
-          </div>
-          <div id="organize-fields" hidden>
-            <label for="organize-from-run" data-i18n="organizeSource">Run with a reviewed candidate</label><select id="organize-from-run"></select>
-            <p id="organize-source-note" class="field-hint" aria-live="polite"></p>
-            <p id="organize-languages" class="organize-output-note" data-i18n="organizeLanguages">Chinese + English · Markdown and PDF for each</p>
-            <p class="field-hint" data-i18n="organizeScope">Organizes the statement, proof, supporting materials and review findings for expert reading. This editorial step does not establish correctness or novelty.</p>
-          </div>
-          <div id="problem-fields" hidden>
-            <label for="problem-id" data-i18n="problem">Problem</label><select id="problem-id"></select>
-            <div id="new-problem"><label for="title" data-i18n="problemTitle">Title · optional</label><input id="title" maxlength="200" data-placeholder="titlePlaceholder"><label for="statement" data-i18n="statement">Problem statement</label><textarea id="statement" rows="4" maxlength="30000" data-placeholder="statementPlaceholder"></textarea></div>
-            <div id="selected-problem" class="problem-preview" hidden></div>
-            <div id="selected-statement-risk" hidden></div>
-            <div id="discovery-choice" class="discovery-choice" hidden aria-live="polite"><strong data-i18n="yourChoice">Your choice</strong><p id="discovery-choice-title"></p><p class="field-hint" data-i18n="discoveryCarry">The Find dossier, notes and sources will accompany this problem. Review your choice, then start solving.</p><button id="clear-discovery" type="button" class="text-button" data-i18n="clearChoice">Clear choice</button></div>
-            <div id="proof-fields" hidden><label for="proof" data-i18n="proof">Proof to review</label><textarea id="proof" rows="5" maxlength="100000" data-placeholder="proofPlaceholder"></textarea></div>
-          </div>
-          <details id="task-options" class="settings task-options">
-            <summary data-i18n="taskOptions">Task preferences · optional</summary>
-            <div id="find-options" class="fields-row"><div class="grow"><label for="source" data-i18n="source">Preferred source · optional</label><input id="source" type="url" placeholder="https://…" maxlength="2048"></div><div class="narrow"><label for="count" data-i18n="shortlistSize">Shortlist size</label><input id="count" type="number" value="5" min="1" max="50"></div></div>
-            <label for="instructions" data-i18n="instructions">Task instructions · optional</label>
-            <textarea id="instructions" rows="2" maxlength="30000" data-placeholder="instructionsPlaceholder" aria-describedby="instructions-hint"></textarea>
-            <p id="instructions-hint" class="field-hint" data-i18n="instructionsHint">Add requirements for this task, such as Lean verification. The original problem statement stays unchanged.</p>
-          </details>
-          <section id="agent-slots" class="agent-slots-settings" aria-labelledby="agent-slots-title" hidden>
-            <div class="model-heading"><h3 id="agent-slots-title">Connections for parallel agents</h3><a id="configure-agent-slots" class="text-button" href="/agents" target="_blank" rel="noopener">Configure agents ↗</a></div>
-            <label class="budget-choice"><input id="use-agent-slots" type="checkbox" aria-describedby="agent-slots-summary"><span id="use-agent-slots-label">Use configured agent slots</span></label>
-            <p id="agent-slots-summary" class="field-hint" aria-live="polite"></p>
-            <button id="refresh-agent-slots" type="button" class="text-button">Refresh</button>
-            <p id="agent-slots-error" class="notice" role="status" hidden></p>
-          </section>
-          <section id="task-model-settings" class="model-settings" aria-labelledby="model-settings-title">
-            <div class="model-heading"><h3 id="model-settings-title" data-i18n="modelSettings">Model for this task</h3><button id="models-refresh" class="text-button" type="button" data-i18n="modelsRefresh">Refresh models</button></div>
-            <div class="model-fields">
-              <div><label for="backend" data-i18n="provider">Provider</label><select id="backend"><option value="" data-i18n="useConfig">Use configuration</option><option value="codex">Codex</option><option value="chat">OpenAI API</option></select></div>
-              <div><label for="model-select" data-i18n="model">Model</label><select id="model-select"><option value="" data-i18n="useConfig">Use configuration</option></select><div id="manual-model" hidden><label for="model" data-i18n="modelIdentifier">Model ID</label><input id="model" maxlength="200" autocomplete="off" spellcheck="false" placeholder="gpt-6-astra"></div></div>
-              <div><label for="effort-select" data-i18n="effort">Reasoning effort</label><select id="effort-select"><option value="" data-i18n="useConfig">Use configuration</option></select><div id="manual-effort" hidden><label for="effort" data-i18n="effortIdentifier">Reasoning effort value</label><input id="effort" maxlength="50" autocomplete="off" spellcheck="false"></div></div>
-              <div id="reasoning-mode-field" hidden><label for="reasoning-mode" data-i18n="chatMode">Reasoning mode</label><select id="reasoning-mode"><option value="" data-i18n="useConfig">Use configuration</option></select></div>
-            </div>
-            <div id="codex-auth-fields" class="codex-auth-fields">
-              <div class="fields-row">
-                <div><label for="codex-auth" data-i18n="codexAuth">Codex authentication & billing</label><select id="codex-auth"><option value="" data-i18n="useConfig">Use configuration</option><option value="chatgpt" data-i18n="codexChatGPTAuth">ChatGPT sign-in · subscription usage</option><option value="api_key" data-i18n="codexApiAuth">API key · API billing</option></select></div>
-                <div id="codex-key-field" hidden><label for="codex-key-env" data-i18n="apiKeyEnv">API key environment variable</label><input id="codex-key-env" maxlength="128" pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" spellcheck="false" placeholder="OPENAI_API_KEY"></div>
-              </div>
-              <p id="codex-auth-hint" class="field-hint"></p>
-            </div>
-            <p class="model-preview"><span data-i18n="effectiveModel">New task will use</span><strong id="model-preview" aria-live="polite"></strong></p>
-            <p id="models-error" class="notice" role="status" hidden></p>
-            <p id="model-capability-warning" class="notice" role="status" hidden></p>
-            <details id="model-help" class="inline-help"><summary data-i18n="modelHelp">Model details & availability</summary>
-              <p id="models-status" class="field-hint" role="status" aria-live="polite"></p>
-              <p id="model-description" class="field-hint" hidden></p>
-              <p class="field-hint" data-i18n="modelCatalogHint">The catalog reports available choices, not guaranteed account access. You can enter an unlisted model ID.</p>
-              <p class="field-hint" data-i18n="modelScope">Applies to new tasks only. Your config file, saved runs and account stay unchanged.</p>
-              <p id="backend-hint" class="field-hint"></p>
-            </details>
-          </section>
-          <details class="settings"><summary><span data-i18n="budgetSettings">Budget & agent settings</span><span class="muted" data-i18n="configDefault">defaults from config.yaml</span></summary>
-            <div class="fields-row" id="solve-team-limits" hidden><div id="solve-parallel-field" hidden><label for="solve-parallel" data-i18n="solveParallel">Solve parallelism</label><input id="solve-parallel" type="number" min="1" max="32" step="1" aria-describedby="solve-parallel-hint"><p id="solve-parallel-hint" class="field-hint" data-i18n="solveParallelHint">Maximum simultaneous Solve researchers, including peer checks. Supervision is separate overhead. Allocation changes at research checkpoints.</p></div>
-            <div id="solve-groups-field" hidden><label for="solve-groups" data-i18n="solveGroups">Maximum research groups</label><input id="solve-groups" type="number" min="1" max="32" step="1" aria-describedby="solve-groups-hint"><p id="solve-groups-hint" class="field-hint" data-i18n="solveGroupsHint">Optional active-group cap. All groups share the total Solve parallelism; this is not a per-group agent count.</p></div></div>
-            <div class="fields-row"><div><label for="budget" data-i18n="timeBudget">Time budget · minutes</label><input id="budget" type="number" min="0.01" step="any"></div><div><label for="iterations" data-i18n="roundBudget">Maximum rounds</label><input id="iterations" type="number" min="1" step="1"></div></div>
-            <div id="solve-full-budget-field" hidden><label class="budget-choice"><input id="solve-full-budget" type="checkbox" aria-describedby="solve-full-budget-hint"><span data-i18n="fullSolveBudget">Use full Solve time budget</span></label><p id="solve-full-budget-hint" class="field-hint" data-i18n="fullSolveBudgetHint">Continue research and self-checking until the total time limit, even after a complete claim. Other limits, errors or your stop request can still interrupt work. This does not replace Verify or guarantee a solution.</p></div>
-            <div id="solve-adaptive-field" hidden><label class="budget-choice"><input id="solve-adaptive" type="checkbox" aria-describedby="solve-adaptive-hint"><span data-i18n="adaptiveCoordination">Let the supervisor improve coordination</span></label><p id="solve-adaptive-hint" class="field-hint" data-i18n="adaptiveCoordinationHint">Optional, off by default. With supervised Solve and explicit parallelism, adjust review timing, archive suggestions and collaboration guidance. Changes and their rationale stay visible.</p></div>
-            <div class="fields-row" id="native-capabilities"><div><label for="multi-agent" data-i18n="specialistAgents">Specialist agents</label><select id="multi-agent"><option value="" data-i18n="useConfig">Use configuration</option><option value="inherit" data-i18n="nativeInherit">Inherit isolated Codex settings</option><option value="true" data-i18n="enabled">Enabled</option><option value="false" data-i18n="disabled">Disabled</option></select></div><div><label for="memories" data-i18n="researchMemories">Research memories</label><select id="memories"><option value="" data-i18n="useConfig">Use configuration</option><option value="inherit" data-i18n="nativeInherit">Inherit isolated Codex settings</option><option value="true" data-i18n="enabled">Enabled</option><option value="false" data-i18n="disabled">Disabled</option></select></div></div>
-            <p class="field-hint" data-i18n="capabilitiesHint">Codex settings apply within MathARCS's separate account. Review sessions always disable memories. Extra agents share the research budget and can use more tokens.</p>
-            <p class="field-hint" data-i18n="overrideHint">Overrides apply to this task only. Credentials stay in your environment.</p>
-          </details>
-          <p id="start-readiness" class="notice" role="status" hidden></p>
-          <div id="form-error" class="notice error" role="alert" hidden></div>
-          <button id="start" type="submit" class="primary" aria-describedby="start-readiness" disabled><span id="start-label">Start finding</span><span aria-hidden="true">↗</span></button>
-          <p class="form-footnote" data-i18n="backgroundHint">Runs in the background. You can close this page and return later.</p>
-        </form>
-      </section>
-
-      <section class="panel history">
-        <div class="section-heading"><h2 data-i18n="recentRuns">Research history</h2><button id="refresh" class="icon-button" type="button" aria-label="Refresh"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 6a8 8 0 0 1 13 3l1 3M4 12l1 3a8 8 0 0 0 13 3"/></svg></button></div>
-        <div class="history-controls"><div class="grow"><label for="history-search" data-i18n="historySearchLabel">Search history</label><input id="history-search" type="search" autocomplete="off" data-placeholder="historySearch"></div><div><label for="history-filter" data-i18n="historyFilter">Task status</label><select id="history-filter"><option value="all" data-i18n="historyAll">All tasks</option><option value="running" data-i18n="historyRunning">Running</option><option value="attention" data-i18n="historyAttention">Needs attention</option><option value="completed" data-i18n="historyCompleted">Finished</option></select></div></div>
-        <div class="history-meta"><span id="history-count" role="status" aria-live="polite"></span><details class="inline-help"><summary data-i18n="historyHelp">How history is grouped</summary><p class="field-hint" data-i18n="historyHint">Find keeps its shortlist. Solve and Verify are grouped by problem, with earlier attempts folded below.</p></details></div>
-        <div id="run-list" class="run-list"></div>
-      </section>
-    </div>
-
-    <section id="run-detail" class="panel detail" hidden aria-label="Selected run">
-      <div class="section-heading"><div><p id="detail-id" class="eyebrow"></p><h2 id="detail-title"></h2></div><span id="detail-state" class="badge"></span></div>
-      <div id="run-facts" class="run-facts"></div>
-      <div id="research-outcome" hidden></div>
-      <div id="solve-team" hidden></div>
-      <div id="run-message" class="notice" hidden></div>
-      <div id="runtime-summary" class="notice runtime-summary" role="status" hidden></div>
-      <div class="run-actions"><button id="stop" class="secondary danger" type="button" data-i18n="stop">Stop task</button><button id="show-resume" class="secondary" type="button" data-i18n="resume">Resume / add direction</button><button id="verify-latest" class="secondary" type="button" data-i18n="verifyLatest">Verify latest candidate</button><button id="organize-reviewed" class="secondary" type="button" data-i18n="organizeReviewed" hidden>Organize for expert review</button><a id="download" class="text-button" data-i18n="download">Download report ↓</a></div>
-      <form id="resume-form" class="resume-form" hidden><label for="direction" data-i18n="direction">Additional direction · optional</label><textarea id="direction" rows="3" maxlength="30000" data-placeholder="directionPlaceholder"></textarea><div class="fields-row"><div><label for="resume-budget" data-i18n="newTotalBudget">New total time budget · minutes</label><input id="resume-budget" type="number" min="0.01" step="any"></div><div><label for="resume-rounds" data-i18n="newTotalRounds">New total round limit</label><input id="resume-rounds" type="number" min="1"></div></div><div class="fields-row" id="resume-team-limits" hidden><div id="resume-parallel-field" hidden><label for="resume-parallel" data-i18n="solveParallel">Solve parallelism</label><input id="resume-parallel" type="number" min="1" max="32" step="1"></div><div id="resume-groups-field" hidden><label for="resume-groups" data-i18n="solveGroups">Maximum research groups</label><input id="resume-groups" type="number" min="1" max="32" step="1"></div></div><div id="resume-full-budget-field" hidden><label class="budget-choice"><input id="resume-full-budget" type="checkbox" aria-describedby="resume-full-budget-hint"><span data-i18n="fullSolveBudget">Use full Solve time budget</span></label><p id="resume-full-budget-hint" class="field-hint" data-i18n="fullSolveBudgetHint">Continue research and self-checking until the total time limit, even after a complete claim. Other limits, errors or your stop request can still interrupt work. This does not replace Verify or guarantee a solution.</p></div><div id="resume-adaptive-field" hidden><label class="budget-choice"><input id="resume-adaptive" type="checkbox" aria-describedby="resume-adaptive-hint"><span data-i18n="adaptiveCoordination">Let the supervisor improve coordination</span></label><p id="resume-adaptive-hint" class="field-hint" data-i18n="adaptiveCoordinationHint">Optional, off by default. Adjust review timing, archive suggestions and collaboration guidance, with recorded reasons.</p></div><p class="field-hint" data-i18n="resumeHint">These replace total limits, rather than adding time. The saved model settings are preserved.</p><details id="resume-lean-limits" class="settings"><summary data-i18n="leanLimits">Independent Lean check resources</summary><p class="field-hint" data-i18n="leanLimitsHint">Optional limits for this task's independent checker. Blank fields keep the saved limits. The Lean threshold is not measured RAM usage.</p><div class="fields-row"><div><label for="resume-lean-memory" data-i18n="leanMemory">Lean memory threshold · MB</label><input id="resume-lean-memory" type="number" min="256" max="32768" step="1"></div><div><label for="resume-lean-address" data-i18n="leanAddress">Virtual address-space limit · MB</label><input id="resume-lean-address" type="number" min="1024" max="32768" step="1"></div><div><label for="resume-lean-timeout" data-i18n="leanTimeout">Total formal check timeout · seconds</label><input id="resume-lean-timeout" type="number" min="1" max="1800" step="any"></div></div></details><p id="resume-readiness" class="notice" role="status" hidden></p><p><button id="resume-account" class="text-button" type="button" data-i18n="resumeAccount" hidden>Manage this task's ChatGPT login</button></p><button id="resume-submit" class="primary small" type="submit" data-i18n="continue" aria-describedby="resume-readiness" disabled>Continue research</button></form>
-      <div class="detail-tabs" role="tablist"><button class="selected" type="button" role="tab" aria-selected="true" data-tab="results" data-i18n="results">Results</button><button type="button" role="tab" aria-selected="false" data-tab="activity" data-i18n="activity">Activity</button><button type="button" role="tab" aria-selected="false" data-tab="report" data-i18n="report">Report</button></div>
-      <div id="results" class="tab-content"></div>
-      <div id="activity" class="tab-content" hidden><div id="runtime-details"></div><h3 data-i18n="visibleProgress">Latest visible output</h3><p id="progress-note" class="field-hint"></p><pre id="progress"></pre><h3 data-i18n="events">Recent checkpoint events</h3><div id="event-list"></div></div>
-      <div id="report" class="tab-content" hidden><p id="report-note" class="field-hint"></p><pre id="report-text"></pre></div>
-    </section>
-    <footer><span>MathARCS</span><span data-i18n="footer">Curiosity starts the run. Evidence decides the result.</span></footer>
-    <div id="toast" class="toast" role="status" hidden></div>
-  </main>
+    </aside>
+    <main class="main">
+      <div id="banner" class="view"></div>
+      <div id="view" class="view"></div>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

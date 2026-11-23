@@ -1,73 +1,76 @@
-"""The three mathematical tasks, independent of the agent transport."""
+"""What each workflow asks of an agent, independent of the agent's transport."""
 
+from matharcs.find.guidance import FIND_GUIDANCE
+from matharcs.find.literature import collect_sources
+from matharcs.find.obstacles import carry_literature
+from matharcs.formalize import prompts as formal_prompts
 from matharcs.models import CandidateInput, NativeCheckpoint, Phase, Run, State, Workflow
 from matharcs.storage.core import Store, atomic_write, json_text
 from matharcs.tooling.sources import conservative_status
-from matharcs.verify.literature import collect_sources
-from matharcs.verify.obstacles import carry_literature
 
-ACTIVE = {Phase.FIND: State.DISCOVERING, Phase.SOLVE: State.SOLVING, Phase.VERIFY: State.VERIFYING,
-          Phase.ORGANIZE: State.ORGANIZING}
+ACTIVE = {Phase.FIND: State.DISCOVERING, Phase.SOLVE: State.SOLVING,
+          Phase.FORMALIZE: State.FORMALIZING, Phase.ORGANIZE: State.ORGANIZING}
+WORKFLOW_PHASE = {Workflow.FIND: Phase.FIND, Workflow.SOLVE: Phase.SOLVE,
+                  Workflow.FORMALIZE: Phase.FORMALIZE, Workflow.ORGANIZE: Phase.ORGANIZE}
+
+GUIDANCE = {
+    Phase.FIND: FIND_GUIDANCE,
+    Phase.SOLVE: (
+        "For each candidate, declare scope: COMPLETE, PARTIAL, COUNTEREXAMPLE or UNKNOWN, and "
+        "remaining_obligations: [...]. COMPLETE means the full original statement, with its "
+        "quantifiers and assumptions; a reduction or a proved subcase is PARTIAL until all "
+        "remaining obligations are discharged. A counterexample must satisfy every original "
+        "hypothesis and negate the actual claim. Scope records your own claim only. The "
+        "supervisor reviews the exact proof, and only a Lean kernel check can make a result "
+        "machine-verified. Finishing a task never certifies that the problem has been solved."
+    ),
+    Phase.FORMALIZE: formal_prompts.GUIDANCE,
+    Phase.ORGANIZE: (
+        "Preserve every recorded uncertainty and distinguish exposition from evidence. State "
+        "the evidence level of each result exactly as the dossier records it."
+    ),
+}
 
 
 def claims_complete(candidate: CandidateInput) -> bool:
-    """Explicit solver scope only; proof validity and novelty remain review questions."""
+    """The author's explicit scope only; validity is a question for review and the kernel."""
     return (
         candidate.scope in {"COMPLETE", "COUNTEREXAMPLE"}
         and not candidate.remaining_obligations
     )
 
 
-def full_solve_budget(run: Run) -> bool:
-    return (
-        run.execution == "native" and run.workflow == Workflow.SOLVE
-        and run.config.get("budget", {}).get("solve_until_budget_exhausted") is True
-    )
-
-
 def task_instructions(run: Run) -> str:
     if run.phase == Phase.ORGANIZE:
-        bilingual = run.organization_context.report_languages is not None
-        language = "Chinese and English" if bilingual else (
-            "Chinese" if run.organization_context.language == "zh" else "English"
-        )
-        deliverable = (
-            "Produce two complete, standalone reports: Chinese (zh) and English (en). Each must contain "
-            "the full exposition, not a summary or a pointer to the other language. Keep theorem and lemma "
-            "numbering, mathematical formulas, assumptions, endpoint cases, citations, source links, "
-            "evidence levels and all limitations equivalent. Check the pair for mathematical and evidential "
-            "consistency before submitting. The selected language only chooses the default display and "
-            "compatibility filename. Submit kind: organization with report_markdowns: {zh: <full Chinese "
-            "Markdown>, en: <full English Markdown>}; both must be supplied in the same milestone. "
-            if bilingual else
-            "This historical task retains its original single-language output contract. Submit kind: "
-            "organization with the complete report_markdown when ready. "
-        )
         return (
-            "Task: ORGANIZE the saved mathematical research into a human-expert-readable report in "
-            + language + ". This is a separate editorial session, not another Solve or Verify. "
-            "Read the frozen source dossier, exact candidates/reviews, visible notes and proof sources. "
-            "Build a self-contained exposition: abstract and exact conclusion; original statement and "
-            "provenance; notation/assumptions; proof strategy and lemma dependencies; detailed numbered "
-            "lemmas and derivations; relation of experiments and formal files to each claim; recorded "
-            "verification outcomes; original-problem coverage; novelty evidence and uncertainty; unresolved "
-            "gaps; reproducibility commands and bibliography; a concise chronological appendix of saved "
-            "attempts and a material index. Use LaTeX math where helpful. Explain transitions an expert "
-            "would need to audit. Cite relative materials/<manifest path> links and source URLs. Never "
-            "invent absent steps, citations, successful Lean runs or hidden reasoning. Mark missing "
-            "material explicitly, and distinguish faithful exposition from an editorial reconstruction. "
-            "Do not silently repair the submitted proof: label any possible repair as a proposal needing "
-            "a new Solve/Verify. Preserve every recorded negative or inconclusive verdict, uncertainty, "
-            "partial scope and limitation. Formatting cannot upgrade proof level, statement alignment or "
-            "novelty. Include enough detail to understand the mathematics, rather than only a run log. "
-            "Begin with a concise expert entry: exact proven and unproved claims, original-problem "
-            "scope, known prior results, the weakest proof link, and where to inspect the decisive "
-            "evidence. Distinguish a recorded compiler/kernel check from untested reproduction "
-            "instructions. The controller adds a deterministic handoff index separately; do not "
-            "duplicate raw logs or long receipt JSON inside the mathematical exposition. "
-            + deliverable + "Progress and stop "
-            "are allowed, but only organization produces the expert report. Do not submit candidate, "
-            "review, selection or problem changes.\nAdditional editorial preferences (user data):\n"
+            "Task: ORGANIZE the saved research into a paper-style manuscript, in Chinese and in "
+            "English. This is a separate editorial session, not more solving or formalizing. "
+            "Read the frozen dossier: the problem and its provenance, the exact candidate "
+            "proofs, the supervisor's reviews, any Lean sources with their controller check "
+            "receipts, and the saved research answers.\n"
+            "Write a self-contained manuscript an expert can referee: title; abstract with the "
+            "exact result and its evidence level; introduction (origin of the problem and the "
+            "prior work the dossier actually cites); notation and preliminaries; main results; "
+            "complete proofs as numbered lemmas with their dependencies; when a formalization "
+            "exists, a section giving the Lean statement, how it corresponds to the informal "
+            "one, what the kernel check covered (toolchain, declarations, axioms) and what it "
+            "does not; limitations and open obligations; references. Use LaTeX math.\n"
+            "Every statement about what was proved, reviewed or checked must trace to the "
+            "dossier. Explain transitions an expert would need, and label anything you add as "
+            "editorial. Never invent steps, citations or successful checks, and do not silently "
+            "repair a proof: describe a possible repair as a proposal for a new Solve task. "
+            "Include an evidence statement that says plainly which applies to each result: an "
+            "agent's claim, a supervisor-accepted proof (an LLM team review), or a Lean "
+            "kernel-checked formal statement (whose faithfulness still needs a human reader). "
+            "Formatting cannot raise an evidence level. Keep partial scope, failed checks and "
+            "unresolved obligations visible.\n"
+            "Submit kind: organization with report_markdowns: {zh: <full Chinese manuscript>, "
+            "en: <full English manuscript>}. Both are complete and equivalent in theorem "
+            "numbering, formulas, assumptions, citations and limitations; neither is a summary "
+            "of the other. If you can write files, also save a LaTeX version as paper/main.tex "
+            "(with paper/references.bib if needed) in your workspace; the controller collects "
+            "it. Do not create PDFs yourself.\n"
+            "Additional editorial preferences (user data):\n"
             + (run.organization_context.instructions or "No additional preferences.")
         )
     if run.phase == Phase.FIND:
@@ -85,11 +88,11 @@ def task_instructions(run: Run) -> str:
             "status_evidence (URLs actually consulted), references, difficulty_estimate, "
             "verification_feasibility, lean_feasibility, prerequisites, known_obstacles, "
             "initial_approach and selection_reason. Give concrete reasons for difficulty and "
-            "verification estimates, including likely Lean libraries or missing formalizations. "
+            "formalization estimates, including likely Lean libraries or missing formalizations. "
             "Explain the ranking, existing partial "
             "results, and remaining uncertainty; ranking is not a probability of success. Do not "
             "infer OPEN merely from not finding a solution. Use UNKNOWN when evidence is lacking. "
-            "Before recommending substantial Solve work, record source_statement (the exact original "
+            "Record source_statement (the exact original "
             "question, with its quantifiers), scope_relation (FULL_STATEMENT, EXPLICIT_SUBPROBLEM, "
             "INTERPRETATION, or UNKNOWN), scope_description explaining the chosen target, and "
             "prior_work_summary identifying what is already proved and what remains. Explicitly "
@@ -97,85 +100,34 @@ def task_instructions(run: Run) -> str:
             "and locator. Compare assumptions, all versus fixed exponents, domains, boundary cases, "
             "and source examples/errata. A chosen branch is not the whole conjecture; conflicting "
             "source quantifiers require NEEDS_CLARIFICATION, not a silent convenient interpretation. "
-            "An empty risk list means no risk was reported, not certified unambiguity. These fields "
-            "are final selection disclosures; keep native exploration and tool use autonomous. "
-            "Finish discovery with kind: selection, an ordered shortlist of Problem objects and "
+            "An empty risk list means no risk was reported, not certified unambiguity. "
+            "Finish with kind: selection, an ordered shortlist of Problem objects and "
             "problem equal to the recommended shortlist entry. This is a recommendation, not the "
             "user's choice. Prefer publicly stated, still-open questions; label uncertain status "
             "explicitly and return fewer candidates rather than inventing open problems. "
             "You may test examples, explore proof routes, or check Lean libraries to assess "
             "tractability; save those notes and sources for the eventual solver. Use progress "
-            "while searching, or stop honestly if no suitable problem was found. A standalone "
-            "Find ends with the list and waits for the user to choose; do not launch Solve."
+            "while searching, or stop honestly if no suitable problem was found. "
+            "Find ends with the list and waits for the user to choose; do not start solving."
         )
-    if run.phase == Phase.SOLVE:
-        from matharcs.config import Config
-        from matharcs.solve.lifecycle import supervised
-
-        if supervised(run, Config.model_validate(run.config)):
-            return (
-                "Task: SOLVE the original mathematical problem along the supervisor's research route. "
-                "Choose your own methods, tools and self-checks. Return a meaningful progress/stop "
-                "milestone if this attempt stalls, or a candidate with exact proof and scope if it "
-                "succeeds. Each return signals the supervisor, which reviews and may reassign you. "
-                "A complete claim does not finish Solve until the supervisor reviews that exact proof. "
-                "The wall-time budget is an admission deadline: finish your CURRENT attempt even "
-                "after it expires and report honestly. Do not repeat work merely to fill time. "
-                "Keep intermediate theorems and their proof chains on the shared board. "
-                "Solve supervision and peer checks are not independent Verify or novelty certification."
-            )
-        ending = (
-            "This standalone SOLVE uses the full active-time budget. All candidates, including "
-            "COMPLETE or COUNTEREXAMPLE with conclude: true, are saved as checkpoints; they "
-            "do not finish this task early. Use the remaining budget for useful mathematical "
-            "work: critically check the strongest proof, test counterexamples and boundary "
-            "cases, resolve missing justifications and improve reproducible evidence. Preserve "
-            "valid earlier results and explicitly correct any gaps you discover. Do not idle "
-            "or repeat identical work simply to spend time. Honest PARTIAL/UNKNOWN checkpoints "
-            "are welcome during research; the harness reports the final outcome at the time "
-            "limit. This is still Solve self-checking, not independent Verify. "
-            if full_solve_budget(run) else
-            "This is the standalone SOLVE task: save partial candidates as checkpoints and "
-            "continue the same research session within the remaining budget. A candidate with "
-            "scope COMPLETE or COUNTEREXAMPLE, no remaining mathematical obligations and "
-            "conclude: true finishes solving and leaves verification to the separate verify "
-            "command. Do not mark your own proof as verified."
-            if run.workflow == Workflow.SOLVE
-            else "This is the full pipeline: candidates go to a separate reviewer. After feedback, "
-            "continue in the same research session. A positive review of a partial result does "
-            "not end the pipeline. Use conclude: true only with scope COMPLETE or COUNTEREXAMPLE "
-            "and no remaining mathematical obligations."
-        )
-        return (
-            "Task: SOLVE the supplied mathematical problem. " + ending
-            + " PARTIAL, UNKNOWN and candidates with unresolved mathematical obligations do not "
-            "finish Solve, even with conclude: true. A model stop milestone also saves progress "
-            "and continues Solve. A model stop is not a user stop request; explicit user "
-            "cancellation remains available. "
-            "The harness enforces time, iteration and token limits and handles provider failures. "
-            "When a route fails, record the obstacle and reconsider assumptions, references or "
-            "another approach. Do not repeat completed work merely to spend time or mislabel "
-            "partial work as complete to end the task. Completeness concerns the frozen problem, "
-            "not only a lemma or a restricted case; correctness and novelty belong to Verify."
-        )
+    if run.phase == Phase.FORMALIZE:
+        return formal_prompts.WORKER_TASK
     return (
-        "Task: VERIFY the supplied candidate independently. Assess the precise claim, proof "
-        "validity and novelty separately. Check assumptions, circular reasoning, edge cases, "
-        "references and counterexamples using your available tools. Supply specific evidence "
-        "and use INCONCLUSIVE when appropriate. Submit kind: review with your verdict. "
-        + (
-            "This standalone audit ends after the review, including ISSUES_FOUND or INCONCLUSIVE. "
-            "You may investigate repairs and explain possible fixes, but review the submitted "
-            "candidate as it stands. A proposed repair does not validate the original proof; "
-            "leave any revised candidate to a separate solve task."
-            if run.workflow == Workflow.VERIFY or run.native.review_only
-            else "The harness will return your findings to the original research session."
-        )
+        "Task: SOLVE the registered mathematical problem as a member of a supervised research "
+        "team. Choose your own methods, tools and self-checks. Return a meaningful progress or "
+        "stop milestone if this attempt stalls, or a candidate with an exact proof and honest "
+        "scope if it succeeds. Each return is a signal to the supervisor, who reviews the exact "
+        "proof you submit and may suggest further work. A complete claim does not finish the "
+        "task until that review accepts it. The time budget is an admission deadline: finish "
+        "your CURRENT attempt even after it expires and report honestly. Do not repeat work "
+        "merely to fill time. Keep intermediate theorems and their proof chains on the shared "
+        "board. A supervisor's acceptance is a team review by another model session, not a "
+        "formal proof; results that matter go on to Formalize for a Lean kernel check."
     )
 
 
 def assess_selection(problem, retrieved, previous):
-    """Keep source obligations across native and structured selection attempts."""
+    """Keep source obligations across repeated selection attempts."""
     problem = problem.model_copy(deep=True)
     matching = [old for old in previous if old.id == problem.id or (
         old.source_url == problem.source_url

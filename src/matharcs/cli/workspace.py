@@ -1,4 +1,4 @@
-"""Workspace setup, problem imports, diagnostics, and offline demonstrations."""
+"""Workspace setup, problem imports and diagnostics."""
 
 from __future__ import annotations
 
@@ -8,42 +8,58 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
-import yaml
 
-from matharcs.cli.common import friendly, resources, show_run
+from matharcs.cli.common import friendly, resources
+from matharcs.formalize import lean
 from matharcs.models import Problem, Reference, digest, uid
-from matharcs.providers.base import WorkBackend
 from matharcs.providers.chat import ChatBackend
 from matharcs.providers.codex import NativeWorkBackend
-from matharcs.providers.demo import DemoBackend, demo_problem
+from matharcs.providers.pool import AgentPool
 from matharcs.providers.registry import isolate_credentials
-from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.storage.core import atomic_write, json_text
 from matharcs.tooling.execution import python_exec
 from matharcs.tooling.sources import WebTools
 
+STARTER_CONFIG = """\
+# MathARCS workspace configuration. Every key is optional; see config.example.yaml.
+backend:            # the built-in `default` agent
+  mode: codex       # codex (official Codex agent) or chat (Responses API)
+  codex_auth: chatgpt
+solve:
+  agents: [default]   # team seats; repeat an id for parallel sessions, add pool agents freely
+formalize:
+  agents: [default]
+budget:
+  max_wall_time_minutes: 180
+"""
+
 
 def diagnostics(store, config):
-    try:
-        backend = NativeWorkBackend if config.backend.execution == "native" else WorkBackend
-        codex = isolate_credentials(backend(config.backend, store.root), config, store.root).check()
-    except Exception as error:
-        codex = {"available": False, "reason": str(error)}
-    try:
-        chat = ChatBackend(config.backend).check()
-    except ValueError as error:
-        chat = {"configured": False, "reason": str(error)}
+    """Local readiness only: no model request is made and no key value is read back."""
+    agents = {}
+    pool = AgentPool.load(store.root, config)
+    for identifier in pool.ids():
+        backend = pool.get(identifier).backend
+        try:
+            if backend.mode == "chat":
+                agents[identifier] = ChatBackend(backend).check()
+            else:
+                agents[identifier] = isolate_credentials(
+                    NativeWorkBackend(backend, store.root), config, store.root
+                ).check()
+                agents[identifier].pop("executable", None)
+        except Exception as error:
+            agents[identifier] = {"available": False, "reason": str(error)}
     with tempfile.TemporaryDirectory(dir=store.internal) as temp:
         isolation = python_exec("print('isolation ready')", Path(temp), config.tools)
     return {
         "workspace": str(store.root),
         "database": str(store.db_path),
-        "codex": codex,
-        "chat": chat,
-        "python_isolation": isolation["status"],
-        "isolation_details": isolation["stderr"],
-        "lean": shutil.which(config.tools.lean_command),
-        "bubblewrap": shutil.which("bwrap"),
+        "agents": agents,
+        "agents_scope": "Checked on this machine only. `matharcs agents test` asks each provider for one reply.",
+        "lean_check": lean.preflight(config.formalize.lean, store.root),
+        "source_fetch_isolation": isolation["status"],
+        "bubblewrap": bool(shutil.which("bwrap")),
     }
 
 
@@ -51,7 +67,7 @@ def diagnostics(store, config):
 def serve(
     ctx: typer.Context,
     port: Annotated[
-        int, typer.Option(min=1, max=65535, help="Preferred port; tries the next if busy")
+        int, typer.Option(min=1, max=65535, help="Preferred port to start; exact port with --stop or --status")
     ] = 8765,
     open_browser: Annotated[
         bool, typer.Option("--open", help="Open the local browser interface")
@@ -62,8 +78,14 @@ def serve(
     wsl_direct: Annotated[
         bool, typer.Option(help="Explicitly allow direct WSL IP access from its Windows host")
     ] = False,
+    stop: Annotated[
+        bool, typer.Option("--stop", help="Close this workspace's UI servers; keep research workers running")
+    ] = False,
+    status: Annotated[
+        bool, typer.Option("--status", help="Show this workspace's running UI servers and addresses")
+    ] = False,
 ):
-    """Open a local browser workspace for find, solve and verify."""
+    """Open the browser workspace, inspect it with --status, or close it with --stop."""
     from matharcs.web.server import serve as serve_web
     from matharcs.web.startup import resolve_workspace
 
@@ -71,24 +93,36 @@ def serve(
     root = resolve_workspace(
         ctx.obj["root"], explicit=source is not None and source.name != "DEFAULT"
     )
+    if stop and status:
+        raise ValueError("--stop and --status cannot be combined")
+    if stop or status:
+        action = "--stop" if stop else "--status"
+        if open_browser or loopback_only or wsl_direct:
+            raise ValueError(f"{action} cannot be combined with --open, --loopback-only or --wsl-direct")
+        from matharcs.web.lifecycle import status_servers, stop_servers
+
+        port_source = ctx.get_parameter_source("port")
+        selected_port = port if port_source is not None and port_source.name != "DEFAULT" else None
+        operation = stop_servers if stop else status_servers
+        operation(root, ctx.obj["config"], selected_port)
+        return
     serve_web(root, ctx.obj["config"], port, open_browser, loopback_only, wsl_direct)
 
 
 @friendly
 def init(ctx: typer.Context):
-    """Initialize local storage/configuration and check installed tools; no API key required."""
+    """Create a starter config.yaml if none exists, then report local readiness."""
     store, config = resources(ctx)
-    result = diagnostics(store, config)
-    # Resolve executables for this invocation without persisting machine-specific paths.
     path = store.root / "config.yaml"
     if not path.exists():
-        atomic_write(path, yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False))
-    typer.echo(json_text(result))
+        atomic_write(path, STARTER_CONFIG)
+        typer.echo(f"Wrote {path}")
+    typer.echo(json_text(diagnostics(store, config)))
 
 
 @friendly
 def doctor(ctx: typer.Context):
-    """Check backend authentication and optional mathematical tools."""
+    """Check each pool agent's local readiness and the Lean check environment."""
     store, config = resources(ctx)
     typer.echo(json_text(diagnostics(store, config)))
 
@@ -101,7 +135,9 @@ def add(
     statement: Annotated[str | None, typer.Option()] = None,
     title: Annotated[str | None, typer.Option()] = None,
     problem_id: Annotated[str | None, typer.Option("--id")] = None,
-    formal_target: Annotated[str | None, typer.Option(help="User-pinned Lean proposition")] = None,
+    formal_target: Annotated[
+        str | None, typer.Option(help="Lean proposition you pin as the exact formalization target")
+    ] = None,
 ):
     """Import a user problem, source URL, or a local problem file."""
     store, config = resources(ctx)
@@ -163,24 +199,3 @@ def problems(ctx: typer.Context):
     store, _ = resources(ctx)
     for problem in store.list_problems():
         typer.echo(f"{problem.id}\t{problem.status}\t{problem.title}")
-
-
-@friendly
-def demo(
-    ctx: typer.Context,
-    case: Annotated[
-        str, typer.Option(help="correct / incorrect / hidden-assumption / finite-only")
-    ] = "correct",
-):
-    """Run an offline educational demo with scripted responses and real isolated Python tools."""
-    store, config = resources(ctx)
-    problem = store.save_problem(demo_problem(case))
-    config.budget.max_iterations = 10
-    config.budget.max_input_tokens = config.budget.max_output_tokens = None
-    engine = Orchestrator(store, DemoBackend(case))
-    task = engine.create(config, problem, mode="demo")
-    task.environment["demo_case"] = case
-    store.save(
-        task, "demo_label", description="Scripted backend; real local computations; no model quota"
-    )
-    show_run(store, engine.drive(task.id))

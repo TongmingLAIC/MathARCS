@@ -10,8 +10,10 @@ import webbrowser
 from pathlib import Path
 
 from matharcs.providers.network import apply_network_environment
+from matharcs.web.lifecycle import register_server, unregister_server
 from matharcs.web.network import detect_access, is_wsl, windows_excluded_ports
 from matharcs.web.service import WebService, workspace_key
+from matharcs.web.settings import INSTANCE_PROTOCOL
 
 
 def project_directory(path):
@@ -56,7 +58,7 @@ def start_server(root, config_path, preferred_port, access, excluded_ports=()):
     from matharcs.web.server import LocalServer
 
     expected = {
-        "application": "MathARCS", "protocol": 1,
+        "application": "MathARCS", "protocol": INSTANCE_PROTOCOL,
         "workspace_key": workspace_key(root, config_path), "access": access.identity(),
     }
     port, attempts = preferred_port, 0
@@ -95,23 +97,30 @@ def serve(root, config_path=None, port=8765, open_browser=False, loopback_only=F
     excluded = windows_excluded_ports() if access.bind == "127.0.0.1" else ()
     server, actual_port = start_server(root, config_path, port, access, excluded_ports=excluded)
     url = access.url(actual_port)
-    print(
-        f"MathARCS {'is already running' if server is None else 'is ready'}.\n"
-        f"Workspace: {root.resolve()}\nPort: {actual_port}\n"
-        f"Local: {access.url(actual_port, '127.0.0.1')}", flush=True,
-    )
-    if access.browser_host != "127.0.0.1":
-        print(f"Direct WSL access (explicitly enabled): {url}", flush=True)
-    elif is_wsl():
-        print(f"Windows: {access.url(actual_port, 'localhost')} (WSL localhost forwarding)", flush=True)
-    if open_browser:
-        webbrowser.open(url)
-    if server is None:
-        return
-    print("Press Ctrl+C to close the UI server. Research workers keep running.", flush=True)
     try:
+        if server is not None:
+            register_server(server)
+        print(
+            f"MathARCS {'is already running' if server is None else 'is ready'}.\n"
+            f"Workspace: {root.resolve()}\nPort: {actual_port}\n"
+            f"Local: {access.url(actual_port, '127.0.0.1')}", flush=True,
+        )
+        if access.browser_host != "127.0.0.1":
+            print(f"Direct WSL access (explicitly enabled): {url}", flush=True)
+        elif is_wsl():
+            print(f"Windows: {access.url(actual_port, 'localhost')} (WSL localhost forwarding)", flush=True)
+        if open_browser:
+            webbrowser.open(url)
+        if server is None:
+            return
+        print(
+            "Press Ctrl+C or run matharcs serve --stop to close the UI server. "
+            "Research workers keep running.", flush=True,
+        )
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        if server is not None:
+            server.server_close()
+            unregister_server(server)

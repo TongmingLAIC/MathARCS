@@ -43,7 +43,7 @@ def _settings(path: Path, *, json_format=False):
 
 
 def known_credential_env_names(root: Path, config=None) -> set[str]:
-    """Include saved/inactive slots and configured providers, not just this task.
+    """Include every pool agent and configured provider, not just this task.
 
     ``config`` additionally supplies an already-loaded config (for example from
     an explicit config path). The selected task's immutable route is untouched.
@@ -79,13 +79,18 @@ def known_credential_env_names(root: Path, config=None) -> set[str]:
         if isinstance(providers, Mapping):
             for provider in providers.values():
                 connection(provider)
-        solve = value.get("solve") or {}
-        if isinstance(solve, Mapping):
-            connection(solve.get("supervisor_backend"))
-            for slot in solve.get("agent_slots") or []:
-                if isinstance(slot, Mapping):
-                    connection(slot.get("backend"))
-    for slot in roster.get("slots") or []:
-        if isinstance(slot, Mapping):
-            connection(slot.get("backend"))
+        for agent in value.get("agents") or []:
+            if isinstance(agent, Mapping):
+                connection(agent.get("backend"))
+        for name in ("solve", "formalize"):
+            team = value.get(name) or {}
+            if isinstance(team, Mapping):
+                connection(team.get("supervisor_backend"))
+                for slot in team.get("agent_slots") or []:
+                    if isinstance(slot, Mapping):
+                        connection(slot.get("backend"))
+    # 0.1 stored the browser's entries under "slots".
+    for agent in [*(roster.get("agents") or []), *(roster.get("slots") or [])]:
+        if isinstance(agent, Mapping):
+            connection(agent.get("backend"))
     return names

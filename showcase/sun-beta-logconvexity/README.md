@@ -59,7 +59,7 @@ Before submission:
 - Resolve the specific source-access gap retained in the reviews and update comparisons with the closest prior polynomial log-convexity results. A dated conjecture statement is not proof of present-day priority.
 - Explain the certificate construction and its scope in a manuscript; evaluate a common presentation with Franel before deciding whether to split papers.
 
-The first formal attempt failed through memory consumption; later successful replay does not erase that history. No new Lean compilation, mathematical review or literature search was performed for this export. Read [resource requirements](../../docs/resources.md) before attempting compilation.
+The first formal attempt failed through memory consumption; later successful replay does not erase that history. No new Lean compilation, mathematical review or literature search was performed for this export. Read [resource requirements](../../docs/configuration.md#lean-and-memory) before attempting compilation.
 
 ## Publication copy
 

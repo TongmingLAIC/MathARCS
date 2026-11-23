@@ -2,13 +2,17 @@
 
 English | [简体中文](README.cn.md)
 
-[Project overview](../README.md) · [Usage](../docs/usage.md) · [Evidence policy](../docs/evidence.md)
+[Project overview](../README.md) · [Usage](../docs/usage.md) · [How results are established](../docs/workflows.md)
 
 This showcase selects three mathematical results for manuscript development. Selection favors a substantive argument, an exact unbounded statement, and useful supporting evidence. It does not certify novelty, expert approval or journal acceptance. The previous general demonstration collection remains in Git history.
 
-These are historical Solve/Verify/Organize records. They were not regenerated as an
-evaluation of the new [supervised Solve workflow](../docs/solve-teams.md). Its supervisor
-opinions and proof-board reviews do not retrospectively strengthen the evidence below.
+These are historical records of the MathARCS 0.1 pipeline (Find → Solve → Verify → Organize),
+kept as they were exported. In 0.1, "Verify" was a separate review by another model session;
+the platform has since replaced it with supervisor review inside
+[Solve](../docs/workflows.md#solve) and the controller's Lean kernel check in
+[Formalize](../docs/workflows.md#formalize). Nothing below was regenerated with the current
+workflows, and none of it should be read as a current evidence level: an "AI review" entry
+is a model's opinion, and "Lean" entries describe what was replayed at the time.
 
 | Result | Potential mathematical contribution | Saved verification | Manuscript role |
 | --- | --- | --- | --- |
@@ -42,4 +46,4 @@ Literature judgments are historical: 2026-10-23 for beta/Franel and 2026-10-21 f
 
 The collection contains full bilingual Markdown/PDF reports, complete submitted proofs, review summaries, compact evidence records, certificate data and available Lean sources. The beta and Franel publication manifests distinguish original-source hashes from exported-file hashes, record stable identifier aliases and document omitted downloaded article full texts. Their PDFs are regenerated from public Markdown. Mesh retains its previously curated evidence and partial formal project.
 
-Credentials, subscription details, personal paths, runtime sessions, databases, downloaded papers and build caches do not belong in this directory. Original local experiments remain unchanged. Integrity checks authenticate listed file bytes, not mathematics or novelty. See [resource requirements](../docs/resources.md) before reproducing Lean checks; source file size is not a measure of compilation memory.
+Credentials, subscription details, personal paths, runtime sessions, databases, downloaded papers and build caches do not belong in this directory. Original local experiments remain unchanged. Integrity checks authenticate listed file bytes, not mathematics or novelty. See [resource requirements](../docs/configuration.md#lean-and-memory) before reproducing Lean checks; source file size is not a measure of compilation memory.

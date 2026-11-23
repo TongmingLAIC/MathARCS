@@ -28,7 +28,7 @@ def interrupted_elapsed(run: Run, resources: dict | None) -> float | None:
     is preferable to charging hours of downtime. Remote Chat responses may keep
     running after their worker exits, so this correction does not apply to them.
     """
-    if (not run.active_since or run.execution != "native" or run.mode not in {"codex", "work"}
+    if (not run.active_since or run.mode != "codex"
             or not resources or resources.get("state") != "interrupted"):
         return None
     # A Codex primary may have hosted Responses peers still running after this
@@ -51,29 +51,24 @@ def interrupted_elapsed(run: Run, resources: dict | None) -> float | None:
 
 
 def remaining(run: Run, config: Config) -> float:
-    limit = (run.native.finalization.deadline_elapsed_seconds
-             if run.native.finalization.status == "running"
-             else config.budget.max_wall_time_minutes * 60)
-    return max(0.0, limit - elapsed(run))
+    return max(0.0, config.budget.max_wall_time_minutes * 60 - elapsed(run))
 
 
 def exhausted(run: Run, config: Config) -> str | None:
     if remaining(run, config) <= 0:
-        if run.native.finalization.status == "running":
-            return "Finalization time budget reached"
         return "Active wall-time budget reached"
     return hard_limit_reason(run, config)
 
 
 def hard_limit_reason(run: Run, config: Config) -> str | None:
-    """Non-time limits remain binding during the extra closing turn."""
+    """Limits that bind even while in-flight team attempts are allowed to finish."""
     if run.iteration >= config.budget.max_iterations:
         return "Iteration budget reached"
     for name in ("input_tokens", "output_tokens"):
         limit = getattr(config.budget, f"max_{name}")
         count = getattr(run.usage, name)
         if limit is not None:
-            if run.mode == "manual" or run.usage.unknown_calls:
+            if run.usage.unknown_calls:
                 return "Token usage is unknown; cannot enforce the configured token budget"
             if count is not None and count >= limit:
                 return f"Measured {name} budget reached (checked between calls)"

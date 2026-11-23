@@ -1,4 +1,4 @@
-"""Deterministic expert handoffs and explicitly transformed public text exports.
+"""Deterministic reader handoffs and explicitly transformed public text exports.
 
 No model calls, compilation, evidence upgrades or mutation of frozen reports.
 Original receipts apply to original bytes only, never to a redacted derivative.
@@ -18,10 +18,8 @@ from urllib.parse import quote
 from matharcs.models import digest
 from matharcs.storage.core import json_text
 
-VERSION = "expert-delivery-v3"
+VERSION = "reader-handoff-v4"
 PUBLIC_VERSION = "public-text-export-v1"
-_DEPENDENCY_SNAPSHOTS = {"lake-manifest.snapshot.json", "mathlib-lake-manifest.snapshot.json"}
-_DEPENDENCY_FILES = {"lean-toolchain", "lake-manifest.json", "lakefile.toml", "lakefile.lean"}
 
 
 def _md(value):
@@ -34,172 +32,65 @@ def _link(path):
 
 
 def build(run, materials):
-    """Create a separate derived entry point; authenticate inputs at the caller."""
+    """A derived entry point for readers. Inputs are authenticated by the caller."""
+    from matharcs.organize.brief import render
+
     context = run.organization_context
     if context is None:
-        raise ValueError("An expert handoff requires a frozen organization context")
-    by_hash = {}
-    for item, _ in materials:
-        by_hash.setdefault(item.sha256, []).append(item.path)
-    formal = []
-    candidates = []
-    files = {}
-    for number, candidate in enumerate(run.candidates, 1):
-        prefix = f"handoff/candidate-{number}"
-        files[prefix + ".proof.md"] = (candidate.proof + "\n").encode()
-        files[prefix + ".review.json"] = json_text({
-            "candidate_id": candidate.id, "candidate_sha256": candidate.sha256,
-            "claim": candidate.claim, "assumptions": candidate.assumptions,
-            "scope": candidate.scope, "level": candidate.level,
-            "remaining_obligations": candidate.remaining_obligations,
-            "reviews": [review.model_dump(mode="json") for review in candidate.reviews],
-        }).encode()
-        latest = candidate.reviews[-1] if candidate.reviews else None
-        candidates.append({
-            "id": candidate.id, "sha256": candidate.sha256, "claim": candidate.claim,
-            "proof": prefix + ".proof.md", "review": prefix + ".review.json",
-            "level": candidate.level, "scope": candidate.scope,
-            "verdict": latest.verdict if latest else "UNASSESSED",
-            "coverage": latest.original_problem_coverage if latest else "UNASSESSED",
-            "novelty": latest.novelty if latest else "UNKNOWN",
-            "proof_step_count": len(latest.proof_steps) if latest else 0,
-            "unresolved_steps": latest.proof_coverage.unresolved_steps if latest else [],
-            "remaining_obligations": candidate.remaining_obligations + (latest.remaining_obligations if latest else []),
-        })
-        for review_number, review in enumerate(candidate.reviews, 1):
-            receipt = review.formal_receipt
-            if not receipt:
-                continue
-            candidate_matches = receipt.get("candidate_sha256") == candidate.sha256
-            sources = []
-            for source in receipt.get("sources", []):
-                matching = by_hash.get(source.get("sha256"), [])
-                sources.append({**source, "captured_paths_with_same_sha256": matching,
-                                "source_bytes_available": bool(matching)})
-            formal.append({
-                "candidate_id": candidate.id, "review_number": review_number,
-                "status": receipt.get("status", "UNKNOWN") if candidate_matches else "INAPPLICABLE",
-                "recorded_status": receipt.get("status", "UNKNOWN"),
-                "candidate_sha256": receipt.get("candidate_sha256"),
-                "candidate_hash_matches": candidate_matches,
-                "applicability": "CANDIDATE_HASH_MATCHES" if candidate_matches else "CANDIDATE_HASH_MISSING_OR_MISMATCHED",
-                "scope": receipt.get("scope", "UNKNOWN"),
-                "statement_alignment": receipt.get("statement_alignment", "NOT_CERTIFIED"),
-                "lean_version": receipt.get("lean_version", "NOT_RECORDED"),
-                "request": receipt.get("request", {}), "sources": sources,
-                "declarations": receipt.get("declarations", []),
-                "recorded_steps": receipt.get("steps", []),
-                "receipt_path": next((item.path for item, _ in materials
-                    if item.path == f"{context.source_run_id}/{receipt.get('artifact', '')}"), None),
-                "limitations": [
-                    "Recorded argv use the original isolated runner filesystem; they are evidence, not a portable shell script.",
-                    "Only listed declarations are covered. Other conclusions require handwritten review unless separately evidenced.",
-                    "Natural-language/formal equivalence needs external evidence. This export performs no new check.",
-                ],
-            })
-    dependencies = [{"path": item.path, "sha256": item.sha256,
-                     "kind": "snapshot" if PurePosixPath(item.path).name in _DEPENDENCY_SNAPSHOTS else "project_file"}
-                    for item, _ in materials
-                    if PurePosixPath(item.path).name in _DEPENDENCY_FILES | _DEPENDENCY_SNAPSHOTS]
-    dependency_names = {PurePosixPath(item["path"]).name for item in dependencies}
-    gaps = []
-    if any(not item["candidate_hash_matches"] for item in formal):
-        gaps.append("A formal receipt has a missing or mismatched candidate hash and is INAPPLICABLE to this candidate; its recorded success is not formal coverage here.")
-    if formal and "lean-toolchain" not in dependency_names:
-        gaps.append("No lean-toolchain file was captured; consult the receipt's recorded Lean version.")
-    if formal and "lake-manifest.json" not in dependency_names:
-        gaps.append(
-            "Only dependency manifest snapshots were captured, not a project lake-manifest.json; snapshots do not establish the lockfile or imported libraries used for the recorded compilation."
-            if dependency_names & _DEPENDENCY_SNAPSHOTS else
-            "No lake-manifest.json was captured; imported library revisions are not pinned by this handoff.")
-    if any(not s["source_bytes_available"] for item in formal for s in item["sources"]):
-        gaps.append("Some checked source bytes are absent; do not substitute a same-named file with a different hash.")
-    if not formal:
-        gaps.append("No formal execution receipt is recorded; this handoff does not establish Lean verification.")
+        raise ValueError("A handoff requires a frozen organization context")
+    paths = sorted(item.path for item, _ in materials)
+    lean = [path for path in paths if path.endswith(".lean")]
     index = {
         "version": VERSION, "source_run_id": context.source_run_id,
         "source_sha256": context.source_sha256, "problem_sha256": context.problem_sha256,
-        "problem": run.problem.model_dump(mode="json") if run.problem else None,
-        "candidates": candidates, "formal_checks": formal, "dependency_files": dependencies,
-        "dependency_binding": "NOT_CERTIFIED",
-        "reproduction_gaps": gaps,
-        "automatic_replay_available": False,
-        "limitations": [
-            "Deterministic navigation of frozen evidence, not a new review or proof.",
-            "Dependency files and code are untrusted. No Lake hooks or download scripts are executed by this export.",
-            "Captured project dependency files are not automatically proven identical to the libraries used by the recorded runner.",
-            "File hashes authenticate captured bytes; a successful hash check does not verify mathematics.",
-        ],
+        "evidence": context.evidence, "materials": paths, "lean_sources": lean,
+        "omitted": context.omitted, "limitations": context.limitations,
+        "scope": "A reading guide derived from frozen records. It verifies nothing by itself.",
     }
-    files["handoff/index.json"] = json_text(index).encode()
+    files = {"handoff/index.json": json_text(index).encode(),
+             "handoff/check_files.py": _CHECK_FILES.encode()}
     for language in ("zh", "en"):
-        files[f"handoff/START_HERE.{language}.md"] = _entry(run, index, language).encode()
-    files["handoff/check_files.py"] = _CHECK_FILES.encode()
+        files[f"handoff/START_HERE.{language}.md"] = _entry(run, index, language, render).encode()
     return files
 
 
-def _entry(run, index, language):
+def _entry(run, index, language, render):
     def tr(cn, en):
         return cn if language == "zh" else en
-    languages = run.organization_context.report_languages or [run.organization_context.language]
-    report_links = " · ".join(
-        f"[{('中文报告' if lang == 'zh' else 'English report')}](../report.{lang}.md)"
-        if len(languages) > 1 else f"[{('中文报告' if lang == 'zh' else 'English report')}](../report.md)"
-        for lang in languages)
-    sections = [tr("# 专家交接：从这里开始", "# Expert handoff: start here"),
-        tr("本页为本地自动生成的阅读入口，不新增验证，也不提升证明或新颖性等级。完整细节在双语报告和冻结材料中。",
-           "This locally generated entry point adds no verification and upgrades no proof or novelty status. Full details remain in the bilingual reports and frozen materials."),
-        report_links + " · [Structured index](index.json) · [Evidence manifest](../manifest.json)",
-        tr("**交付范围：报告正文提及的补充材料或额外附件未必包含在本包中。请按 `manifest.json` 核对冻结材料、按 `handoff/files.json` 核对实际导出文件；完整性检查通过只表示索引所列文件的字节匹配，不保证所有被提及的附件齐全。缺失附件须另行提供并说明来源。这是交付边界，不是对数学结论的新否定。**",
-           "**Delivery scope: supplements or additional attachments mentioned in the reports may not be included in this bundle. Check `manifest.json` for frozen materials and `handoff/files.json` for actual exported files. A successful integrity check means only that the listed file bytes match; it does not establish that every referenced attachment is present. Missing attachments must be supplied separately with their provenance. This is a delivery boundary, not a new adverse mathematical finding.**"),
-        tr("## 先核对命题与结论", "## Check the statement and conclusions first"),
-        _md(run.problem.title if run.problem else ""),
-        tr("原题完整陈述、假设和来源见 `index.json → problem`；不以标题或摘要代替量词、定义域和边界。",
-           "The complete statement, assumptions and sources are in `index.json → problem`; titles and summaries do not replace quantifiers, domains or boundaries.")]
-    for number, candidate in enumerate(index["candidates"], 1):
-        sections += [f"### {number}. {_md(candidate['id'])}",
-            f"{_md(candidate['claim'])}",
-            f"`{candidate['level']}` · scope `{candidate['scope']}` · review `{candidate['verdict']}` · coverage `{candidate['coverage']}` · novelty `{candidate['novelty']}`",
-            f"[Proof](candidate-{number}.proof.md) · [All reviews and steps](candidate-{number}.review.json)",
-            tr(f"已记录 {candidate['proof_step_count']} 个证明步骤；逐项对照依赖、检查 ID 和未覆盖项。",
-               f"{candidate['proof_step_count']} proof steps recorded; inspect their dependencies, check IDs and unresolved entries."),
-            tr("未完成义务：", "Remaining obligations: ") + (_md("; ".join(candidate["remaining_obligations"])) or "—")]
-    sections += [tr("## 形式化覆盖与复现", "## Formal coverage and reproduction"),
-        tr("只对下列回执明确列出的声明主张形式检查；等号情形、推广、最优性等附加结论若未列入，仍需书面复核。自然语言命题与 Lean 定理的对应性不是由编译成功自动确认的。",
-           "Formal checking applies only to declarations explicitly listed in the receipts below. Additional equality cases, generalizations or optimality claims need written review unless separately listed. Successful compilation does not certify natural-language/formal equivalence.")]
-    for receipt in index["formal_checks"]:
-        sections.append(f"- {_md(receipt['candidate_id'])} / review {receipt['review_number']}: `{receipt['status']}`; alignment `{receipt['statement_alignment']}`")
-        if not receipt["candidate_hash_matches"]:
-            sections.append(tr(
-                "  **不可适用：回执候选哈希缺失或不匹配，不能作为当前候选的形式验证证据。** 原始记录状态：",
-                "  **INAPPLICABLE: the receipt candidate hash is missing or mismatched; this does not verify the current candidate.** Recorded status: ")
-                + _md(receipt["recorded_status"]))
-        sections.append("  Lean: " + _md(receipt["lean_version"]))
-        for declaration in receipt["declarations"]:
-            name = declaration.get("name", "UNNAMED") if isinstance(declaration, dict) else declaration
-            sections.append("  - " + _md(name))
-        for source in receipt["sources"]:
-            paths = source["captured_paths_with_same_sha256"]
-            links = ", ".join(f"[{_md(p)}]({_link(p)})" for p in paths)
-            sections.append("  - " + (links or tr("缺少对应源码", "Matching source absent")) + "; SHA-256 `" + str(source.get("sha256", "UNKNOWN")) + "`")
-    sections += [tr("1. 解压完整材料包，在包根目录运行 `python handoff/check_files.py`，只核对文件完整性。\n2. 在 `index.json` 查看 `formal_checks` 的完整定理类型、axioms、源码哈希和原始 argv；argv 中的隔离路径不能直接在本机执行。\n3. 检查冻结的 Lean/Lake 依赖文件，在独立受限环境准备对应版本，核对依赖源码后再重放。缺少依赖锁定或源码时先补齐，不能声称可一键复现。\n4. 逐项核对书面证明、Lean 声明与原题；没有自动执行任何材料中的脚本或 Lake 钩子。",
-        "1. Extract the complete bundle and run `python handoff/check_files.py` from its root; this checks file integrity only.\n2. Inspect `formal_checks` in `index.json` for full declaration types, axioms, source hashes and recorded argv; isolated paths in argv are not directly runnable locally.\n3. Inspect captured Lean/Lake dependency files and prepare matching versions in a separate restricted environment before replay. Resolve missing dependency pins or sources first; this is not a one-click replay claim.\n4. Check the written proof, Lean declarations and original problem individually. No supplied scripts or Lake hooks are executed automatically.")]
-    if index["dependency_files"]:
-        sections += [tr("### 依赖文件与快照导航", "### Dependency files and snapshots"),
-            tr("依赖快照未必是编译时实际使用的锁文件；项目文件也未自动绑定到回执中的导入库。下列链接仅供复核，环境对应关系仍为 `NOT_CERTIFIED`。",
-               "Dependency snapshots may not be the lockfile actually used for compilation; project files are not automatically bound to the receipt's imported libraries either. These links support inspection only; environment correspondence remains `NOT_CERTIFIED`.")]
-        for dependency in index["dependency_files"]:
-            label = (tr("依赖快照", "Dependency snapshot") if dependency["kind"] == "snapshot"
-                     else tr("项目依赖文件", "Project dependency file"))
-            sections.append(f"- {label}: [{_md(dependency['path'])}]({_link(dependency['path'])}); SHA-256 `{dependency['sha256']}`")
-    if index["reproduction_gaps"]:
-        sections += [tr("### 尚缺的复现条件", "### Missing reproduction conditions")]
-        sections += ["- " + _md(value) for value in index["reproduction_gaps"]]
-    sections += [tr("## 新颖性与专家检查顺序", "## Novelty and expert review order"),
-        tr("先读证明，再核对命题范围和关键步骤，最后逐项比较最接近的已有结果。`candidate-*.review.json` 保留全部历史检查和文献障碍；旧失败不会因新审查而消失。请分别记录数学正确性、题意对应和新颖性判断。",
-           "Read the proof, check its scope and key steps, then compare the closest prior results individually. `candidate-*.review.json` retains all historical checks and literature obstacles; later review does not erase earlier failures. Record correctness, statement alignment and novelty separately."),
-        tr("公开分享请使用独立的脱敏文本包；原始材料包保留原始字节，可能包含本机路径。脱敏后的源码不能直接继承原始 Lean 回执。",
-           "Use the separate sanitized text bundle for public sharing. The original evidence bundle preserves bytes and may contain local paths. Redacted source does not inherit the original Lean receipt.")]
+
+    title = _md(run.problem.title if run.problem else index["source_run_id"])
+    sections = [
+        f"# {tr('阅读入口', 'Start here')}: {title}",
+        tr("先读同目录上一级的论文稿（`report.zh.md` / `report.en.md` 及对应 PDF），再按下面的顺序核对证据。",
+           "Read the manuscript one level up (`report.en.md` / `report.zh.md` and the PDFs), then "
+           "check the evidence in the order below."),
+        render(run, language).strip(),
+        tr("## 建议的检查顺序", "## Suggested order of checking"),
+        tr("1. 对照原问题逐条核对论文中的主定理陈述。\n2. 若有 Lean 源码：先读主定理的 Lean 陈述，确认它与原问题一致；"
+           "再在自己的环境中重新编译所列源码。\n3. 逐步审读非形式证明，尤其是主管审查意见中提到的环节。\n4. 独立检索已有文献，判断结果是否已知。",
+           "1. Compare the main theorem in the manuscript with the original problem, clause by clause.\n"
+           "2. If Lean sources exist: read the main theorem's Lean statement and confirm it says what "
+           "the problem says; then recompile the listed sources in your own environment.\n"
+           "3. Read the informal proof step by step, especially the steps the supervisor's reviews mention.\n"
+           "4. Search the literature yourself to judge whether the result is already known."),
+    ]
+    if index["lean_sources"]:
+        sections += [tr("## Lean 源码", "## Lean sources")]
+        sections += [f"- [{_md(path)}]({_link(path)})" for path in index["lean_sources"]]
+    sections += [tr("## 全部材料", "## All materials")]
+    sections += [f"- [{_md(path)}]({_link(path)})" for path in index["materials"]]
+    if index["omitted"]:
+        sections += [tr("## 未收录的材料", "## Material not included")]
+        sections += ["- " + _md(value) for value in index["omitted"]]
+    sections += [
+        tr("## 完整性检查", "## Integrity check"),
+        tr("在解压后的目录中运行 `python handoff/check_files.py`，可核对各文件字节与清单一致。这不验证数学，也不认证新颖性。",
+           "Run `python handoff/check_files.py` in the extracted directory to compare every file "
+           "with the manifest. This verifies bytes, not mathematics or novelty."),
+        tr("公开分享请使用独立的脱敏文本包；原始材料包保留原始字节，可能包含本机路径。脱敏后的源码不继承原始 Lean 回执。",
+           "Use the separate sanitized text bundle for public sharing. The original bundle preserves "
+           "bytes and may contain local paths. Redacted sources do not inherit the original Lean receipt."),
+    ]
     return "\n\n".join(sections) + "\n"
 
 

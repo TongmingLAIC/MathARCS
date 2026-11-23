@@ -1,63 +1,57 @@
-"""Public workspace settings, excluding credentials and provider connection details."""
+"""Public workspace and run settings, excluding credentials and connection details."""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
-from matharcs.config import BackendConfig, Config
-from matharcs.models import digest
-from matharcs.providers.catalog import effective_provider
+from matharcs.config import DEFAULT_AGENT, BackendConfig, Config
+from matharcs.models import Workflow, digest
+from matharcs.providers.pool import team_summary
+
+# Bumped with the browser API, so a server left running by an earlier version is never
+# mistaken for this one: `serve` starts beside it, and --status/--stop ignore it.
+INSTANCE_PROTOCOL = 2
 
 
-def config_summary(config: Config):
+def workspace_defaults(config: Config) -> dict:
+    """What a new task uses unless the form says otherwise."""
+
+    def team(settings):
+        return {"agents": settings.agents or [DEFAULT_AGENT] * (settings.parallel_agents or 1),
+                "supervisor": settings.supervisor, "max_groups": settings.max_groups,
+                "adaptive_coordination": settings.adaptive_coordination,
+                "board_review_interval_seconds": settings.board_review_interval_seconds}
+
     return {
         "model_defaults": BackendConfig().model_dump(include={"model", "reasoning_effort"}),
-        "backend": config.backend.mode,
-        "provider": effective_provider(config),
-        "model": config.backend.model,
-        "reasoning_effort": config.backend.reasoning_effort,
-        "reasoning_mode": config.backend.chat.reasoning_mode,
-        "codex_auth": config.backend.codex_auth,
-        "codex_api_key_env": config.backend.codex_api_key_env,
-        # Responses provider connection details remain private in run summaries.
-        # Codex's editable auth selector needs only its explicit env-variable name.
-        "api_key_env": config.backend.codex_api_key_env if (
-            config.backend.mode == "codex" and config.backend.codex_auth == "api_key"
-        ) else None,
-        "api_key_configured": (
-            bool(os.environ.get(config.backend.api_key_env_name))
-            if config.backend.uses_api_key else None
-        ),
-        "execution": config.backend.execution,
         "budget_minutes": config.budget.max_wall_time_minutes,
         "max_iterations": config.budget.max_iterations,
-        "solve_until_budget_exhausted": config.budget.solve_until_budget_exhausted,
-        "solve_parallel_agents": config.solve.parallel_agents,
-        "solve_max_groups": config.solve.max_groups,
-        "solve_coordination": config.solve.coordination,
-        "solve_adaptive_coordination": config.solve.adaptive_coordination,
-        "solve_board_review_interval_seconds": config.solve.board_review_interval_seconds,
-        "solve_agent_slots": [
-            {"id": slot.id, "label": slot.label, "backend": slot.backend.mode,
-             "provider": slot.backend.provider or slot.backend.mode,
-             "model": slot.backend.model, "reasoning_effort": slot.backend.reasoning_effort,
-             "codex_auth": slot.backend.codex_auth}
-            for slot in config.solve.agent_slots
-        ],
-        "finalize_minutes": config.budget.finalize_minutes,
-        "native_multi_agent": config.backend.native_multi_agent,
-        "native_memories": config.backend.native_memories,
-        "native_web_search": config.backend.native_web_search,
-        "formal_limits": config.verification.model_dump(
-            include={
-                "formal_memory_mb",
-                "formal_address_space_mb",
-                "formal_timeout_seconds",
-            }
-        ),
+        "full_budget": config.budget.solve_until_budget_exhausted,
+        "allow_api_billing": config.budget.allow_api_billing,
+        "solve": team(config.solve),
+        "formalize": team(config.formalize),
+        "find": {"agent": config.find.agent or DEFAULT_AGENT},
+        "organize": {"agent": config.organize.agent or DEFAULT_AGENT},
         "resource_limits": config.resources.model_dump(),
     }
+
+
+def run_settings(config: Config, workflow) -> dict:
+    """The pinned agents and limits of one saved run."""
+    workflow = Workflow(workflow)
+    result = {
+        "team": team_summary(config, workflow),
+        "budget_minutes": config.budget.max_wall_time_minutes,
+        "max_iterations": config.budget.max_iterations,
+        "full_budget": config.budget.solve_until_budget_exhausted if workflow == Workflow.SOLVE else None,
+    }
+    if workflow.team:
+        team = config.team(workflow)
+        result.update(max_groups=team.max_groups, effective_max_groups=team.group_limit,
+                      adaptive_coordination=team.adaptive_coordination)
+    if workflow == Workflow.FORMALIZE:
+        result["lean"] = config.formalize.lean.model_dump(exclude={"library_paths"})
+    return result
 
 
 def workspace_key(root, config_path=None):

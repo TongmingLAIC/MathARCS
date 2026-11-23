@@ -23,4 +23,4 @@ Reproduction order:
 3. Compile this unchanged source and inspect the target theorem's type and axioms. Then perform kernel replay, recording commands, versions, logs and source hashes as new evidence.
 4. Independently check statement alignment and the mathematical argument; compilation does not determine novelty.
 
-The historical `check.py` included among the report materials is a cache-dependent compilation helper, not a portable certificate checker. It is retained as provenance and is not run by this export. The [resource guide](../../../docs/resources.md) explains memory and disk planning. The first historical attempt exceeded its resource allowance; no new compilation was performed while preparing this showcase.
+The historical `check.py` included among the report materials is a cache-dependent compilation helper, not a portable certificate checker. It is retained as provenance and is not run by this export. The [resource guide](../../../docs/configuration.md#lean-and-memory) explains memory and disk planning. The first historical attempt exceeded its resource allowance; no new compilation was performed while preparing this showcase.

@@ -13,38 +13,34 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from pydantic import ValidationError
 
-from matharcs.models import Model
-from matharcs.providers.agent_roster import AgentRoster
+from matharcs.config import DEFAULT_AGENT
+from matharcs.formalize.artifacts import read_formal_artifact
+from matharcs.models import Model, validation_summary
 from matharcs.providers.catalog import ModelCatalog
-from matharcs.verify.artifacts import read_formal_artifact
-from matharcs.web.account import AccountChangeRequest, CodexAccount
-from matharcs.web.agent_roster import AgentConnections
+from matharcs.providers.pool import AgentRoster, task_backends
+from matharcs.web.account import AccountChangeRequest
 from matharcs.web.jobs import BusyError
 from matharcs.web.model_directory import codex_models
 from matharcs.web.network import LocalAccess
+from matharcs.web.pool import AgentConnections
 from matharcs.web.service import ResumeRequest, StartRequest, workspace_key
+from matharcs.web.settings import INSTANCE_PROTOCOL
 
+SCRIPT, STYLE = "text/javascript; charset=utf-8", "text/css; charset=utf-8"
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
-    "/agents": ("agents.html", "text/html; charset=utf-8"),
-    "/agents.js": ("agents.js", "text/javascript; charset=utf-8"),
-    "/agents.css": ("agents.css", "text/css; charset=utf-8"),
-    "/agent-slots.js": ("agent-slots.js", "text/javascript; charset=utf-8"),
-    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-    "/dom.js": ("dom.js", "text/javascript; charset=utf-8"),
-    "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
-    "/model-selector.js": ("model-selector.js", "text/javascript; charset=utf-8"),
-    "/account-panel.js": ("account-panel.js", "text/javascript; charset=utf-8"),
-    "/solve-teams.js": ("solve-teams.js", "text/javascript; charset=utf-8"),
-    "/solve-board.js": ("solve-board.js", "text/javascript; charset=utf-8"),
-    "/research-details.js": ("research-details.js", "text/javascript; charset=utf-8"),
-    "/history.js": ("history.js", "text/javascript; charset=utf-8"),
-    "/outcomes.js": ("outcomes.js", "text/javascript; charset=utf-8"),
-    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/app.css": ("app.css", STYLE),
+    "/core.js": ("core.js", SCRIPT),
+    "/i18n.js": ("i18n.js", SCRIPT),
+    "/views.js": ("views.js", SCRIPT),
+    "/run-view.js": ("run-view.js", SCRIPT),
+    "/pool-view.js": ("pool-view.js", SCRIPT),
+    "/app.js": ("app.js", SCRIPT),
     "/mark.svg": ("mark.svg", "image/svg+xml"),
 }
-RUN_ROUTE = re.compile(r"/api/runs/(run-[a-f0-9]{12})(?:/(resume|stop|report|artifact|organized|activity|solve-material|solve-message|solve-channel))?")
+RUN_ROUTE = re.compile(r"/api/runs/(run-[a-f0-9]{12})(?:/(resume|stop|report|artifact|formal-source|organized|activity|solve-material|solve-message|solve-channel))?")
 AGENT_ROUTE = re.compile(r"/api/agents/([a-z][a-z0-9_-]{0,63})/account(?:/(login|switch|logout|cancel))?")
+AGENT_TEST = re.compile(r"/api/agents/([a-z][a-z0-9_-]{0,63})/test")
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -55,11 +51,6 @@ class LocalServer(ThreadingHTTPServer):
         self.service = service
         self.access = access or LocalAccess()
         self.csrf_token = secrets.token_urlsafe(32)
-        self.account = CodexAccount(
-            lambda: self.service.config().backend.codex_command,
-            root=lambda: self.service.store.root,
-            excluded_env=lambda: self.agents.excluded_env(),
-        )
         self.agents = AgentConnections(lambda: self.service)
         self.catalog = ModelCatalog(
             lambda: self.service.config(),
@@ -75,51 +66,20 @@ class LocalServer(ThreadingHTTPServer):
         if self.server_port == 80:
             self.hosts.update(f"{host}:80" for host in self.access.hosts)
 
+    def ensure_ready(self, config, workflow):
+        """Admit a new task: known model capabilities first, then each agent's own readiness."""
+        for backend in task_backends(config, workflow):
+            self.catalog.validate_selection(config.model_copy(update={"backend": backend}))
+        return self.agents.ensure_ready(config, workflow)
+
     def server_close(self):
         try:
-            self.account.close()
+            self.agents.close()
         finally:
-            try:
-                self.agents.close()
-            finally:
-                super().server_close()
+            super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
-    def ensure_config_ready(self, config):
-        if config.backend.mode in {"codex", "work"} and config.backend.codex_auth == "api_key":
-            if config.budget.max_external_cost_usd == 0:
-                raise ValueError("Codex API-key research is blocked by max_external_cost_usd: 0")
-            self.server.agents.ensure_codex_api(config.backend, config)
-            return
-        self.ensure_backend_ready(config.backend.mode, config.backend.execution)
-
-    def ensure_backend_ready(self, mode, execution):
-        """Reject unready browser tasks before persisting inputs or launching workers."""
-        if mode not in {"codex", "work"} or execution != "native":
-            return
-        status = self.server.account.status()
-        if not status.get("available"):
-            raise ValueError(
-                "MathARCS's isolated Codex backend is unavailable. Install or configure "
-                "Codex, then refresh the account panel before starting research."
-            )
-        account = status.get("account") or {}
-        if account.get("type") == "apiKey":
-            raise ValueError(
-                "Codex research requires a ChatGPT login, but MathARCS is using an API key. "
-                "Use Switch account in the MathARCS account panel to sign in with ChatGPT."
-            )
-        if not status.get("authenticated") or account.get("type") not in {
-            "chatgpt", "chatgptAuthTokens",
-        }:
-            pending = (status.get("login") or {}).get("status") == "pending"
-            action = "Complete ChatGPT sign-in" if pending else "Sign in with ChatGPT"
-            raise ValueError(
-                f"{action} in the MathARCS account panel before starting or resuming "
-                "Codex research. Your local Codex CLI / IDE login is separate."
-            )
-
     def setup(self):
         super().setup()
         self.connection.settimeout(10)
@@ -173,10 +133,7 @@ class Handler(BaseHTTPRequestHandler):
         except BusyError as exc:
             self.respond(409, {"error": str(exc)})
         except ValidationError as exc:
-            self.respond(400, {"error": "; ".join(
-                f"{'.'.join(map(str, e['loc'])) or 'request'}: {e['msg']}"
-                for e in exc.errors(include_input=False, include_url=False)
-            )})
+            self.respond(400, {"error": validation_summary(exc, "request")})
         except (ValueError, OSError) as exc:
             self.respond(400, {"error": str(exc)})
         except Exception:
@@ -195,24 +152,20 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/instance":
             service = self.server.service
             self.respond(200, {
-                "application": "MathARCS", "protocol": 1,
+                "application": "MathARCS", "protocol": INSTANCE_PROTOCOL,
                 "workspace_key": workspace_key(service.store.root, service.config_path),
                 "access": self.server.access.identity(),
             })
         elif path == "/api/bootstrap":
             self.respond(200, {**self.server.service.bootstrap(), "csrf_token": self.server.csrf_token})
-        elif path == "/api/account":
-            self.respond(200, self.server.account.status())
         elif path == "/api/agents":
-            self.respond(200, {
-                **self.server.agents.store.public(), "csrf_token": self.server.csrf_token,
-            })
+            self.respond(200, {**self.server.agents.public(), "csrf_token": self.server.csrf_token})
         elif match := AGENT_ROUTE.fullmatch(path):
             identifier, action = match.groups()
             if action:
                 self.respond(405, {"error": "Use POST for agent account actions"})
             else:
-                self.respond(200, self.server.agents.operate(self.server.agents.slot(identifier)))
+                self.respond(200, self.server.agents.operate(self.server.agents.backend(identifier)))
         elif path == "/api/models":
             query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             if set(query) - {"provider", "refresh", "codex_auth", "codex_api_key_env"} or any(len(v) != 1 for v in query.values()):
@@ -241,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.service.store.load(run_id)
                 report = self.server.service.text_artifact(run_id, "report.md", limit=10000000)
                 if report["truncated"]:
-                    raise ValueError("Report exceeds the browser download limit; use matharcs export")
+                    raise ValueError("The record exceeds the browser download limit; use matharcs export")
                 self.respond(
                     200, report["text"].encode(), "text/markdown; charset=utf-8",
                     Content_Disposition=f'attachment; filename="{run_id}.md"',
@@ -252,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                 if ("format" not in query or set(query) - {"format", "language"}
                         or any(len(values) != 1 for values in query.values())):
-                    raise ValueError("Supply one report format and optionally one language: zh or en")
+                    raise ValueError("Supply one format and optionally one language: zh or en")
                 format = query["format"][0]
                 language = query.get("language", [None])[0]
                 data = read_report(self.server.service.store, run_id, format, language=language)
@@ -266,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
                 if format == "public_bundle":
                     suffix = "-public-text"
                 self.respond(200, data, content_type,
-                             Content_Disposition=f'attachment; filename="{run_id}-expert-report{suffix}.{extension}"')
+                             Content_Disposition=f'attachment; filename="{run_id}-manuscript{suffix}.{extension}"')
             elif action in {"solve-message", "solve-channel"}:
                 from matharcs.solve.board import SolveBoard
                 from matharcs.solve.bulletin.events import channels, rows
@@ -295,6 +248,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, SolveBoard(service.store, run_id).material(query["sha256"][0]),
                              "text/plain; charset=utf-8",
                              Content_Disposition='attachment; filename="solve-material.txt"')
+            elif action == "formal-source":
+                # The exact frozen bytes the controller checked, from the checkpoint itself.
+                run = self.server.service.store.load(run_id)
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if set(query) != {"candidate", "path"} or any(len(v) != 1 for v in query.values()):
+                    raise ValueError("Supply one candidate and one source path")
+                source = next((
+                    item for candidate in run.candidates
+                    if candidate.id == query["candidate"][0] and candidate.formal
+                    for item in candidate.formal.files if item.path == query["path"][0]
+                ), None)
+                if source is None:
+                    raise ValueError("No such submitted Lean source in this run")
+                self.respond(
+                    200, source.content.encode("utf-8"), "text/plain; charset=utf-8",
+                    Content_Disposition="attachment; filename*=UTF-8''"
+                    + quote(source.path.rsplit("/", 1)[-1], safe=""),
+                )
             elif action == "artifact":
                 service = self.server.service
                 service.store.load(run_id)
@@ -330,20 +301,33 @@ class Handler(BaseHTTPRequestHandler):
             return
         data = json.loads(self.rfile.read(length))
         path = urlsplit(self.path).path
-        if path == "/api/runs":
+        if path == "/api/shutdown":
+            service = self.server.service
+            expected = workspace_key(service.store.root, service.config_path)
+            if not isinstance(data, dict) or data != {"workspace_key": expected}:
+                self.respond(409, {"error": "The UI workspace/configuration does not match"})
+                return
+            self.respond(202, {"status": "stopping"})
+            # This handler runs on a request thread, outside serve_forever.
+            # The startup finally block closes UI resources; detached workers
+            # and their checkpoints are not part of this server's lifecycle.
+            self.server.shutdown()
+        elif path == "/api/runs":
             with self.server.mutation_lock:
                 self.respond(202, self.server.service.start(
-                    StartRequest.model_validate(data), ensure_backend=self.ensure_backend_ready,
-                    validate_model=self.server.catalog.validate_selection,
-                    ensure_agent_slots=self.server.agents.ensure_ready,
-                    ensure_config=self.ensure_config_ready,
+                    StartRequest.model_validate(data), ensure_ready=self.server.ensure_ready,
                 ))
         elif path == "/api/agents":
             roster = AgentRoster.model_validate(data)
             with self.server.mutation_lock:
-                self.respond(200, {
-                    **self.server.agents.save(roster), "csrf_token": self.server.csrf_token,
-                })
+                result = self.server.agents.save(roster)
+                self.server.catalog.clear()
+                self.respond(200, {**result, "csrf_token": self.server.csrf_token})
+        elif match := AGENT_TEST.fullmatch(path):
+            Model.model_validate(data)
+            # One real request to the provider: slow, and it changes nothing here, so it
+            # does not hold the mutation lock.
+            self.respond(200, self.server.agents.test(match.group(1)))
         elif match := AGENT_ROUTE.fullmatch(path):
             identifier, action = match.groups()
             if not action:
@@ -354,22 +338,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 Model.model_validate(data)
             with self.server.mutation_lock:
-                slot = self.server.agents.slot(identifier)
-                self.server.service.ensure_account_change_allowed(slot.id)
-                self.respond(200, self.server.agents.operate(slot, action))
-        elif path in {"/api/account/login", "/api/account/cancel"}:
-            Model.model_validate(data)
-            operation = self.server.account.start if path.endswith("/login") else self.server.account.cancel
-            result = operation()
-            self.server.catalog.clear()
-            self.respond(200, result)
-        elif path in {"/api/account/switch", "/api/account/logout"}:
-            AccountChangeRequest.model_validate(data)
-            with self.server.mutation_lock:
-                self.server.service.ensure_account_change_allowed()
-                operation = self.server.account.switch if path.endswith("/switch") else self.server.account.logout
-                result = operation()
-                self.server.catalog.clear()
+                backend = self.server.agents.backend(identifier)
+                if action in {"switch", "logout"}:
+                    self.server.service.ensure_account_change_allowed(backend.codex_identity)
+                result = self.server.agents.operate(backend, action)
+                if identifier == DEFAULT_AGENT:
+                    self.server.catalog.clear()
                 self.respond(200, result)
         elif match := RUN_ROUTE.fullmatch(path):
             run_id, action = match.groups()
@@ -377,9 +351,7 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.mutation_lock:
                     self.respond(202, self.server.service.resume(
                         run_id, ResumeRequest.model_validate(data),
-                        ensure_backend=self.ensure_backend_ready,
-                        ensure_agent_slots=self.server.agents.ensure_ready,
-                        ensure_config=self.ensure_config_ready,
+                        ensure_ready=self.server.agents.ensure_ready,
                     ))
             elif action == "stop":
                 Model.model_validate(data)

@@ -72,9 +72,12 @@ def test_pending_chat_resume_retains_recovery_and_replaces_current_error(store):
     paused = engine.drive(run.id)
     assert paused.native.active_attempt and paused.iteration == 0
     saved = paused.model_dump()
-    with pytest.raises(ValueError, match="Recover the pending attempt"):
-        engine.resume(run.id, mode="codex")
-    assert store.load(run.id).model_dump() == saved
+    # The pending response belongs to this route; a resume can never move the task to another.
+    moved = Config.model_validate(paused.config)
+    moved.backend.mode = "codex"
+    with pytest.raises(ValueError, match="keeps its agent, account and model"):
+        engine.resume(run.id, config=moved)
+    assert store.load(run.id).model_dump() == saved and calls == ["create"]
     resumed = engine.resume(run.id)
     assert calls == ["create", "recover"]
     assert recovered[0].last_error is None

@@ -4,6 +4,7 @@ import ipaddress
 import re
 import socket
 import time
+import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -17,6 +18,17 @@ from matharcs.models import Problem, Reference, digest, now
 from matharcs.storage.core import atomic_write, json_text
 
 USER_AGENT = "MathARCS/0.1 (+local mathematical research; Python httpx)"
+# RFC 2544 benchmarking range. The "fake-IP" DNS of a local proxy answers every proxied name
+# from it; such an answer is a placeholder, not where the request goes.
+PLACEHOLDER = ipaddress.ip_network("198.18.0.0/15")
+
+
+def proxied(url: str) -> bool:
+    """Would this request leave through a proxy configured in the environment?"""
+    parts = urlsplit(url)
+    proxies = urllib.request.getproxies()
+    return bool(proxies.get(parts.scheme) or proxies.get("all")) and not urllib.request.proxy_bypass(
+        parts.hostname)
 
 
 def public_url(url: str) -> None:
@@ -30,9 +42,24 @@ def public_url(url: str) -> None:
         raise ValueError("Only public HTTP(S) URLs without credentials are allowed")
     if parts.port not in (None, 80, 443):
         raise ValueError("Only HTTP(S) default ports are allowed")
-    addresses = socket.getaddrinfo(parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)
-    if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+    try:
+        literal = ipaddress.ip_address(parts.hostname)
+    except ValueError:
+        literal = None
+    if literal is not None and not literal.is_global:
         raise ValueError("Private/local network destinations are not allowed")
+    addresses = {ipaddress.ip_address(a[4][0])
+                 for a in socket.getaddrinfo(parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)}
+    placeholders = {address for address in addresses if address.version == 4 and address in PLACEHOLDER}
+    if not addresses or any(not address.is_global for address in addresses - placeholders):
+        raise ValueError("Private/local network destinations are not allowed")
+    # Behind a proxy the proxy resolves the name, so a placeholder answer is harmless; without
+    # one the request would really go to that address.
+    if placeholders and not proxied(url):
+        raise ValueError(
+            f"{parts.hostname} resolves to a placeholder address of a local proxy (fake-IP DNS). "
+            "Set HTTPS_PROXY, or the proxies in .matharcs/network.json, so sources are fetched "
+            "through that proxy")
 
 
 def parse_page(html: str, url: str, retrieved_at: str | None = None) -> dict:
@@ -211,6 +238,6 @@ class WebTools:
 
 
 def conservative_status(problem: Problem, retrieved: list[dict], *, previous_assessments=()) -> Problem:
-    from matharcs.verify.policy import assess_problem
+    from matharcs.find.policy import assess_problem
 
     return assess_problem(problem, retrieved, previous_assessments=previous_assessments)

@@ -1,4 +1,4 @@
-"""Public metadata and bounded downloads for editorial reports."""
+"""Public metadata and bounded downloads for organized manuscripts."""
 
 from __future__ import annotations
 
@@ -9,11 +9,17 @@ import stat
 import zipfile
 
 from matharcs.models import Workflow, digest
-from matharcs.organize.workflow import MAX_PDF_BYTES, report_documents, report_filename
+from matharcs.organize import brief
+from matharcs.organize.workflow import (
+    MAX_PDF_BYTES,
+    manuscript_files,
+    report_documents,
+    report_filename,
+)
 from matharcs.storage.artifacts import read_confined, validate_relative
 from matharcs.storage.core import json_text
 
-# Two language PDFs plus the primary compatibility copy, frozen materials and Markdown.
+# Two language PDFs, frozen materials, Markdown and an optional LaTeX version.
 MAX_BUNDLE_BYTES = 84_000_000
 
 
@@ -29,10 +35,8 @@ def _document_summary(store, run, language, document):
                              and info.st_nlink == 1 and 0 < info.st_size <= MAX_PDF_BYTES)
         except OSError:
             pass
-    from matharcs.organize.brief import metadata as brief_metadata
-
     return {
-        "expert_brief_available": bool(document and brief_metadata(run, document, language)),
+        "evidence_statement": bool(document and brief.metadata(run, document, language)),
         "markdown_available": bool(document),
         "pdf_available": pdf_available,
         "pdf_status": document.pdf_status if document else "pending",
@@ -68,8 +72,9 @@ def summary(store, run):
         "public_bundle_available": bool(documents),
         "public_bundle_kind": "sanitized_text_derivative",
         "public_bundle_includes_pdf": False,
-        "report_languages": context.report_languages or [context.language],
         "languages": list(documents),
+        "latex_files": sorted(manuscript_files(store, run)),
+        "evidence": context.evidence,
         "bilingual_complete": set(documents) == {"zh", "en"},
         "reports": reports,
     }
@@ -78,31 +83,30 @@ def summary(store, run):
 def read_report(store, run_id, format, language=None):
     run = store.load(run_id)
     if run.workflow != Workflow.ORGANIZE or run.organization_report is None:
-        raise ValueError("This task has no organized report yet")
+        raise ValueError("This task has no organized manuscript yet")
     if format not in {"markdown", "pdf", "bundle", "public_bundle"}:
-        raise ValueError("Report format must be markdown, pdf, bundle or public_bundle")
+        raise ValueError("Format must be markdown, pdf, bundle or public_bundle")
     if format in {"bundle", "public_bundle"}:
         if language is not None:
-            raise ValueError("The bundle includes every available report language; omit language")
+            raise ValueError("The bundle includes both languages; omit language")
         return _bundle(store, run, public=format == "public_bundle")
     selected = language if language is not None else run.organization_context.language
     if selected not in {"zh", "en"}:
-        raise ValueError("Report language must be zh or en")
+        raise ValueError("Language must be zh or en")
     documents = report_documents(run)
     if selected not in documents:
-        raise ValueError("This saved task does not contain the requested report language")
+        raise ValueError("This saved task does not contain the requested language")
     if format == "markdown":
         return documents[selected].markdown.encode("utf-8")
-    return _read_pdf(store, run, language)
+    return _read_pdf(store, run, selected)
 
 
-def _read_pdf(store, run, language=None):
-    selected = language if language is not None else run.organization_context.language
-    document = report_documents(run)[selected]
+def _read_pdf(store, run, language):
+    document = report_documents(run)[language]
     if document.pdf_status != "ready":
         raise ValueError("PDF is not ready; download Markdown or retry PDF export")
     try:
-        filename = report_filename(run, selected, "pdf") if language is not None else "report.pdf"
+        filename = report_filename(run, language, "pdf")
         data = read_confined(store.run_dir(run.id), "organized/" + filename, MAX_PDF_BYTES)
     except (OSError, ValueError):
         raise ValueError("PDF is missing or unreadable; retry PDF export") from None
@@ -135,27 +139,24 @@ def _build_bundle(store, run, *, public):
     documents = report_documents(run)
     for document in documents.values():
         if digest(document.markdown) != document.markdown_sha256:
-            raise ValueError("The saved organized report failed its integrity check")
+            raise ValueError("The saved manuscript failed its integrity check")
     from matharcs.organize.delivery import build, file_manifest, public_files
 
     materials = list(_read_files(store, run))
     if len({item.path for item, _ in materials}) != len(materials):
         raise ValueError("The bundle contains a duplicate or nonportable material path")
-    files = {"report.md": run.organization_report.markdown.encode("utf-8")}
-    if run.organization_report.pdf_status == "ready":
-        files["report.pdf"] = _read_pdf(store, run)
+    files = {}
     for language, document in documents.items():
-        filename = report_filename(run, language, "md")
-        if filename != "report.md":
-            files[filename] = document.markdown.encode("utf-8")
-            if document.pdf_status == "ready":
-                files[report_filename(run, language, "pdf")] = _read_pdf(store, run, language)
+        files[report_filename(run, language, "md")] = document.markdown.encode("utf-8")
+        if document.pdf_status == "ready":
+            files[report_filename(run, language, "pdf")] = _read_pdf(store, run, language)
+    files.update(manuscript_files(store, run))
     files.update({"materials/" + item.path: data for item, data in materials})
     files["manifest.json"] = json_text(export_manifest(run)).encode("utf-8")
     files.update(build(run, materials))
     files["handoff/files.json"] = file_manifest(files)
     if sum(map(len, files.values())) > MAX_BUNDLE_BYTES:
-        raise ValueError("The expert report bundle exceeds its 84 MB export limit")
+        raise ValueError("The manuscript bundle exceeds its 84 MB export limit")
     if public:
         files = public_files(files)
     output = io.BytesIO()
@@ -169,7 +170,7 @@ def _build_bundle(store, run, *, public):
                 raise ValueError("The bundle contains a duplicate or nonportable material path")
             total += len(data)
             if total > MAX_BUNDLE_BYTES:
-                raise ValueError("The expert report bundle exceeds its 84 MB export limit")
+                raise ValueError("The manuscript bundle exceeds its 84 MB export limit")
             names.add(name)
             # Fixed archive metadata avoids leaking local timestamps or permissions.
             entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
@@ -180,5 +181,5 @@ def _build_bundle(store, run, *, public):
         for name, data in files.items():
             add(name, data)
     if output.tell() > MAX_BUNDLE_BYTES:
-        raise ValueError("The expert report bundle exceeds its 84 MB export limit")
+        raise ValueError("The manuscript bundle exceeds its 84 MB export limit")
     return output.getvalue()

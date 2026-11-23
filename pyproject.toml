@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "matharcs"
-version = "0.1.0"
-description = "Collaborative mathematical research and formal verification with AI agents"
+version = "0.2.0"
+description = "Autoformalization, reasoning and collaborative solving with teams of AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

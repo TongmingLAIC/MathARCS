@@ -8,6 +8,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from matharcs.models import Problem, Run, now
 
 
@@ -149,14 +151,30 @@ class Store:
             row = db.execute("SELECT data FROM runs WHERE id=?", (run_id,)).fetchone()
         if not row:
             raise ValueError(f"Unknown run: {run_id}")
-        return Run.model_validate_json(row[0])
+        try:
+            return Run.model_validate_json(row[0])
+        except ValidationError:
+            raise ValueError(
+                f"{run_id} was saved by an earlier MathARCS version and cannot be opened by this "
+                "one. Its files remain under runs/; it was not migrated or changed."
+            ) from None
 
     def list_runs(self) -> list[Run]:
+        """Current-format runs, newest first. Earlier-format rows are left untouched."""
+        runs = []
         with self.connect() as db:
-            return [
-                Run.model_validate_json(row[0])
-                for row in db.execute("SELECT data FROM runs ORDER BY updated_at DESC")
-            ]
+            for (data,) in db.execute("SELECT data FROM runs ORDER BY updated_at DESC"):
+                try:
+                    runs.append(Run.model_validate_json(data))
+                except ValidationError:
+                    continue
+        return runs
+
+    def legacy_run_count(self) -> int:
+        """Rows this version cannot read. They are reported, never silently migrated."""
+        with self.connect() as db:
+            total = db.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+        return total - len(self.list_runs())
 
     def save_problem(self, problem: Problem) -> Problem:
         with self.connect() as db:

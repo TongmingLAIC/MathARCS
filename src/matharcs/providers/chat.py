@@ -69,6 +69,25 @@ class ChatBackend:
             raise ValueError("Responses API returned a non-object response")
         return value
 
+    def _refusal(self, response) -> str:
+        """Why the provider refused, in its own words when it gave a standard error object.
+
+        Headers and arbitrary bodies are never persisted: only the bounded message and code
+        of the error object, with the key itself removed should an endpoint echo it.
+        """
+        status = response.status_code
+        try:
+            detail = response.json().get("error")
+        except (ValueError, AttributeError):
+            detail = None
+        message = detail.get("message") if isinstance(detail, dict) else None
+        if not isinstance(message, str) or not message.strip():
+            return f"Chat API HTTP {status}; check model, tools, endpoint and API account. No fallback."
+        key = os.environ.get(self.config.chat.api_key_env) or ""
+        text = " ".join(message.replace(key, "[key]").split() if key else message.split())[:600]
+        code = detail.get("code")
+        return f"Chat API HTTP {status}: {text}" + (f" ({code})" if isinstance(code, str) and code else "")
+
     @staticmethod
     def _response_id(value):
         identifier = value.get("id", "")
@@ -342,14 +361,13 @@ class ChatBackend:
             )
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
-            # Do not persist headers, credentials or arbitrary error bodies.
             outcome = BackendStatus.RATE_LIMITED if status == 429 else BackendStatus.FAILED
             pending = recover or response is not None or status >= 500
             return BackendResult(
                 outcome,
                 invoked=submitted,
                 pending=pending,
-                error=f"Chat API HTTP {status}; check model, tools, endpoint and API account. No fallback.",
+                error=self._refusal(error.response),
             )
         except (httpx.HTTPError, ValueError, OSError, TimeoutError) as error:
             # Connection/pool establishment failed before the initial POST could

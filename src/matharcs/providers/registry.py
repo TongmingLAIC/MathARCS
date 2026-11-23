@@ -1,4 +1,4 @@
-"""Transport selection is independent of finding, solving and verifying mathematics."""
+"""Transport selection is independent of the mathematical workflow being run."""
 
 from pathlib import Path
 from typing import Protocol
@@ -35,9 +35,7 @@ def research_backend(config: BackendConfig, root: Path | None = None, *,
                      workspace_config: Config | None = None) -> ResearchBackend:
     if config.mode == "chat":
         return ChatBackend(config)
-    if config.mode in {"codex", "work"}:
-        backend = NativeWorkBackend(config, root=root)
-        return isolate_credentials(backend, workspace_config, root or Path.cwd()) if (
-            workspace_config is not None
-        ) else backend
-    raise ValueError("Manual handoff has no automatic agent transport")
+    backend = NativeWorkBackend(config, root=root)
+    return isolate_credentials(backend, workspace_config, root or Path.cwd()) if (
+        workspace_config is not None
+    ) else backend

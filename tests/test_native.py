@@ -9,20 +9,22 @@ import time
 from uuid import UUID
 
 import pytest
-from typer.testing import CliRunner
+from agents import TeamBackend, fake_lean
 
-from matharcs.cli import app
 from matharcs.config import BackendConfig, Config
-from matharcs.models import Level, Phase, Run, State, Workflow
+from matharcs.models import Level, Phase, Problem, State, Workflow
 from matharcs.providers.base import BackendStatus
 from matharcs.providers.codex import NativeWorkBackend
-from matharcs.providers.demo import demo_problem
 from matharcs.runtime.native import NativeRunner
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.storage.core import json_text
 
+# A stand-in for the Codex CLI. Other test modules import it and patch it by exact line
+# ("args = sys.argv[1:]", "if 'Task: FIND' in prompt:"), so keep those lines and their
+# indentation stable. A team supervisor is scripted for every behaviour: it plans one group
+# over all seats and reviews each complete claim; `lifecycle` sends the first proof back.
 FAKE_NATIVE = r"""
-import json, os, sys, time, uuid
+import json, os, re, sys, time, uuid
 from pathlib import Path
 args = sys.argv[1:]
 if os.environ.get('MATHARCS_FAKE_ENV_LOG'):
@@ -90,6 +92,47 @@ else:
         print(json.dumps({'type':'turn.failed','error':{'message':'429 usage limit'}}), flush=True)
         sys.exit(1)
     work = Path.cwd()
+    answer = Path(args[args.index('--output-last-message')+1])
+
+    def complete():
+        event = {'type':'turn.completed'}
+        if behavior != 'no_usage':
+            previous = json.loads(record.read_text().splitlines()[-1])['payload']['info']['total_token_usage']
+            event['usage'] = {key: previous.get(key, 0) + value for key, value in
+                              {'input_tokens':19,'output_tokens':7,'cached_input_tokens':3}.items()}
+            with record.open('a') as stream:
+                stream.write(json.dumps({'type':'event_msg','payload':{'type':'token_count',
+                             'info':{'total_token_usage':event['usage']}}}) + '\n')
+        print(json.dumps(event), flush=True)
+
+    if prompt.startswith(('Task: SOLVE global supervision', 'Task: FORMALIZE global supervision')):
+        context = json.loads((work / 'supervision-context.json').read_text())
+        candidates = {c['id']: c for c in json.loads((work / 'candidates.json').read_text())}
+        reviews = []
+        for signal in context['signals']:
+            if signal['status'] != 'claimed_complete':
+                continue
+            candidate = candidates[signal['candidate_id']]
+            accepted = not (behavior == 'lifecycle' and candidate['proof'] == 'candidate-1')
+            reviews.append({'candidate_id':candidate['id'], 'candidate_sha256':candidate['sha256'],
+                'verdict':'accepted' if accepted else 'needs_work',
+                'original_problem_coverage':'full' if accepted else 'partial',
+                'rationale':'Scripted comparison with the registered statement, not a model evaluation',
+                'checks':[{'claim':candidate['claim'], 'reasoning':'Scripted check',
+                           'status':'supported' if accepted else 'gap'}],
+                'remaining_obligations':[] if accepted else ['Missing step']})
+        seats = re.search(r'Seat cap: (\d+)', prompt)
+        decision = dict(fields, rationale='Scripted capacity plan', solution_reviews=reviews,
+            groups=[{'id':'research', 'agents':int(seats.group(1)) if seats else 1,
+                     'objective':'Work on the registered problem'}],
+            board_reviews=[{'key':node['key'], 'content_sha256':node['content_sha256'],
+                            'verdict':'needs_work', 'rationale':'The scripted supervisor checks no theorem'}
+                           for node in context['board']['nodes']
+                           if node['key'] in context['required_board_reviews']],
+            summary='Scripted synthesis; nothing here is verified.')
+        answer.write_text('Scripted review.\n```solve-supervision\n' + json.dumps(decision) + '\n```\n')
+        complete()
+        sys.exit(0)
     count_file = work / 'fake-call-count'
     count = int(count_file.read_text()) + 1 if count_file.exists() else 1
     count_file.write_text(str(count))
@@ -102,29 +145,22 @@ else:
                 problem['literature_search'] = {'queries':['completed exact conjecture search'],
                                                'conclusion':'Retained completed search from the same session.'}
             checkpoint.update(kind='selection', problem=problem, shortlist=[problem])
-        elif 'Task: VERIFY' in prompt:
-            checkpoint.update(kind='review', review={'verdict':'INCONCLUSIVE',
-                              'truth_assessment':'Unknown', 'proof_assessment':'Need more evidence'})
+        elif 'Task: ORGANIZE' in prompt:
+            checkpoint.update(kind='organization', report_markdowns={
+                'zh':'# 测试稿\n\n脚本生成的中文正文。', 'en':'# Fixture manuscript\n\nScripted English body.'})
+        elif 'Task: FORMALIZE' in prompt:
+            (work / 'formal').mkdir(exist_ok=True)
+            (work / 'formal' / 'Main.lean').write_text('theorem fixture_identity (n : Nat) : n + 0 = n := by\n  rfl\n')
+            checkpoint.update(kind='formalization', conclude=True, formalization={
+                'statement':'theorem fixture_identity (n : Nat) : n + 0 = n', 'files':['formal/Main.lean'],
+                'module_root':'formal', 'declarations':['fixture_identity'], 'scope':'COMPLETE'})
         else:
             checkpoint.update(kind='candidate', conclude=True,
                               candidate={'claim':'Fixture claim', 'proof':'Fixture proof', 'scope':'COMPLETE'})
     elif behavior in ('lifecycle', 'partial'):
-        if 'Independently review the following' in prompt:
-            candidate = json.loads((work/'candidate.json').read_text())
-            verdict = 'INCONCLUSIVE' if candidate['proof'] == 'candidate-1' else 'NO_ISSUES_FOUND'
-            checkpoint.update(kind='review', review={
-                'verdict':verdict, 'truth_assessment':'A precise claim',
-                'proof_assessment':'Need another step' if verdict == 'INCONCLUSIVE' else 'No gap found',
-                'issues':['Missing step'] if verdict == 'INCONCLUSIVE' else [],
-                'evidence':['Independent algebra check'],
-                'checks':[{'id':'algebra', 'claim':candidate['claim'], 'method':'DERIVATION',
-                           'result':'SUPPORTED', 'reasoning':'Scripted algebra check, not a model evaluation'}],
-                'proof_steps':[{'id':'conclusion', 'kind':'CONCLUSION', 'statement':candidate['claim'],
-                                'check_ids':['algebra']}]})
-        else:
-            checkpoint.update(kind='candidate', conclude=behavior != 'partial',
-                              candidate={'claim':'Sum of odd numbers', 'proof':f'candidate-{count}',
-                                         'scope':'PARTIAL' if behavior == 'partial' else 'COMPLETE'})
+        checkpoint.update(kind='candidate', conclude=behavior != 'partial',
+                          candidate={'claim':'Sum of odd numbers', 'proof':f'candidate-{count}',
+                                     'scope':'PARTIAL' if behavior == 'partial' else 'COMPLETE'})
     elif behavior == 'stop':
         checkpoint['kind'] = 'stop'
     elif behavior == 'malformed':
@@ -133,7 +169,6 @@ else:
     path.parent.mkdir(exist_ok=True)
     if behavior not in ('no_milestone', 'answer_milestone'):
         path.write_text(json.dumps(checkpoint))
-    answer = Path(args[args.index('--output-last-message')+1])
     answer.write_text('Full ordinary Markdown answer with mathematical derivations.\n')
     if behavior == 'answer_milestone':
         checkpoint.update(kind='candidate', conclude=True,
@@ -143,19 +178,13 @@ else:
     if behavior == 'search_trace':
         print(json.dumps({'type':'item.completed','item':{'type':'web_search','action':{
             'query':'exact conjecture solution erratum'}, 'results':[{'url':'https://example.org/paper'}]}}))
-    event = {'type':'turn.completed'}
-    if behavior != 'no_usage':
-        sessions = Path(os.environ['CODEX_HOME']) / 'sessions'
-        sessions.mkdir(parents=True, exist_ok=True)
-        record = sessions / (session + '.jsonl')
-        previous = json.loads(record.read_text().splitlines()[-1])['payload']['info']['total_token_usage'] if record.exists() else {}
-        event['usage'] = {key: previous.get(key, 0) + value for key, value in
-                          {'input_tokens':19,'output_tokens':7,'cached_input_tokens':3}.items()}
-        with record.open('a') as stream:
-            stream.write(json.dumps({'type':'event_msg','payload':{'type':'token_count',
-                         'info':{'total_token_usage':event['usage']}}}) + '\n')
-    print(json.dumps(event), flush=True)
+    complete()
 """
+
+
+def problem():
+    return Problem(id="odd-sum", title="Sum of the first n odd integers",
+                   statement="For every integer n ≥ 0, ∑_{k=1}^n (2k−1) = n².")
 
 
 @pytest.fixture
@@ -166,7 +195,6 @@ def native_config(tmp_path, monkeypatch):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "progress")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "fake-codex-home"))
     config = Config()
-    config.backend.mode = "work"
     config.backend.codex_command = str(executable)
     config.budget.max_wall_time_minutes = 1
     config.budget.max_iterations = 2
@@ -182,10 +210,18 @@ def commands(store, run):
     return [json.loads(path.read_text()) for path in dict.fromkeys(paths) if path.is_file()]
 
 
+def turns(run, role):
+    return [entry for entry in run.native.history if entry["role"] == role]
+
+
+def prompt_of(store, run, entry):
+    return (store.run_dir(run.id) / entry["answer"]).with_name("prompt.md").read_text()
+
+
 @pytest.mark.parametrize("auth", ["chatgpt", "api_key"])
 def test_native_defaults_pin_model_and_preserve_native_tools(tmp_path, auth):
     config = BackendConfig(codex_auth=auth)
-    assert config.execution == "native"
+    assert config.mode == "codex"
     assert config.native_turn_timeout_seconds is None
     backend = NativeWorkBackend(config, root=tmp_path)
     backend.executable = "codex"
@@ -216,7 +252,7 @@ def test_native_search_trace_is_recorded_without_certifying_the_source(store, na
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "search_trace")
     native_config.budget.max_iterations = 1
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     runtime = run.native.history[0]["runtime"]
     assert runtime["search_queries"] == ["exact conjecture solution erratum"]
     assert runtime["source_urls"] == ["https://example.org/paper"]
@@ -228,9 +264,9 @@ def test_native_resume_keeps_session_files_tools_and_usage(store, native_config)
     native_config.backend.model = "gpt-6-astra"
     native_config.backend.reasoning_effort = "max"
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == State.PAUSED and run.iteration == 2
-    assert run.phase == Phase.SOLVE
+    assert run.phase == Phase.FIND
     UUID(run.native.solver_session_id)
     first, second = commands(store, run)
     for command in (first, second):
@@ -249,7 +285,7 @@ def test_cumulative_codex_usage_does_not_exhaust_budget_one_turn_early(store, na
     native_config.budget.max_iterations = 5
     native_config.budget.max_input_tokens = 45
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.iteration == 3 and run.usage.input_tokens == 57
     assert run.usage.output_tokens == 21 and run.usage.cached_input_tokens == 9
     assert run.native.history[-1]["runtime"]["reported_usage"]["input_tokens"] == 57
@@ -258,7 +294,7 @@ def test_cumulative_codex_usage_does_not_exhaust_budget_one_turn_early(store, na
     assert "Measured input_tokens budget reached" in run.stop_reason
 
 
-def test_inconclusive_review_returns_to_same_solver_then_uses_fresh_reviewer(
+def test_review_needing_work_returns_to_the_same_worker_session_with_a_separate_supervisor(
     store,
     native_config,
     monkeypatch,
@@ -266,51 +302,72 @@ def test_inconclusive_review_returns_to_same_solver_then_uses_fresh_reviewer(
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "lifecycle")
     native_config.budget.max_iterations = 8
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
-    assert run.state == State.COMPLETED and run.iteration == 4
+    run = engine.drive(engine.create(native_config, problem(), workflow=Workflow.SOLVE).id)
+    assert run.state == State.COMPLETED, run.last_error
+    # Plan, first proof, review, corrected proof, accepting review.
+    assert run.iteration == 5
     assert len(run.candidates) == 2
-    assert run.candidates[0].reviews[0].verdict == "INCONCLUSIVE"
-    assert run.candidates[0].level == Level.CANDIDATE
-    assert run.candidates[-1].level == Level.SELF_CHECKED
-    history = run.native.history
-    assert history[0]["session_id"] == history[2]["session_id"]
-    assert len({entry["session_id"] for entry in history}) == 3
-    for entry in (history[1], history[3]):
-        prompt = (store.run_dir(run.id) / entry["answer"]).with_name("prompt.md").read_text()
+    campaign = run.native.solve_team.campaign
+    assert [review["verdict"] for review in campaign.candidate_reviews] == ["needs_work", "accepted"]
+    assert run.candidates[0].level == Level.CLAIMED
+    assert run.candidates[-1].level == Level.TEAM_ACCEPTED
+    assert campaign.accepted_candidate_id == run.candidates[-1].id
+    research, supervision = turns(run, "research"), turns(run, "supervision")
+    assert len(research) == 2 and len(supervision) == 3
+    assert research[0]["session_id"] == research[1]["session_id"]
+    assert len({entry["session_id"] for entry in supervision}) == 1
+    assert supervision[0]["session_id"] != research[0]["session_id"]
+    worker = run.native.solve_team.workers["primary"]
+    assert worker.session_id == research[0]["session_id"] and worker.turns == 2
+    assert run.native.solve_team.supervisor_session_id == supervision[0]["session_id"]
+    assert "resume" in commands(store, run)[3] and commands(store, run)[3][-2] == worker.session_id
+    for entry in supervision[1:]:
+        prompt = prompt_of(store, run, entry)
+        # The supervisor reads the exact candidate from its own files, not a pasted answer.
         assert "Full ordinary Markdown" not in prompt
-        assert "Independently review" in prompt
+        assert prompt.startswith("Task: SOLVE global supervision") and "candidates.json" in prompt
 
 
 def test_interrupted_independent_checks_do_not_repeat_a_model_turn(store, native_config, monkeypatch):
-    from matharcs.verify.candidates import CandidateStore
+    from matharcs.runtime import native
 
-    monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "lifecycle")
-    native_config.budget.max_iterations = 8
+    monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "three_tasks")
     engine = Orchestrator(store)
-    original = CandidateStore.prepare_review
+    original = native.collect_sources
 
     def interrupt_checks(*args):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(CandidateStore, "prepare_review", interrupt_checks)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
+    monkeypatch.setattr(native, "collect_sources", interrupt_checks)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == State.PAUSED
-    assert run.iteration == 2 and len(run.native.history) == 1
-    assert run.native.pending_result is not None
-    monkeypatch.setattr(CandidateStore, "prepare_review", original)
+    assert run.iteration == 1 and not run.native.history
+    assert run.native.pending_result is not None and not run.shortlist
+    monkeypatch.setattr(native, "collect_sources", original)
     resumed = engine.resume(run.id)
     assert resumed.state == State.COMPLETED
-    assert resumed.iteration == 4 and len(resumed.native.history) == 4
-    assert len({item["task_id"] for item in resumed.native.history}) == 4
+    assert resumed.iteration == 1 and len(resumed.native.history) == 1
+    assert resumed.native.pending_result is None
+    assert len(commands(store, resumed)) == 1
+    assert [item.id for item in resumed.shortlist] == ["fixture-problem"]
 
 
-def test_passing_partial_candidate_does_not_end_research(store, native_config, monkeypatch):
+def test_reviewed_partial_candidate_does_not_end_research(store, native_config, monkeypatch):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "partial")
-    native_config.budget.max_iterations = 4
+    native_config.budget.max_iterations = 6
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
-    assert run.state == State.PAUSED and run.phase == Phase.SOLVE
-    assert run.candidates[-1].reviews[-1].verdict == "NO_ISSUES_FOUND"
+    run = engine.drive(engine.create(native_config, problem(), workflow=Workflow.SOLVE).id)
+    assert run.state == State.COMPLETED, run.last_error
+    research = turns(run, "research")
+    # The first partial result was reviewed and the same conversation went on working.
+    assert len(research) == 2 and research[0]["session_id"] == research[1]["session_id"]
+    assert [candidate.scope for candidate in run.candidates] == ["PARTIAL", "PARTIAL"]
+    assert all(candidate.level == Level.CLAIMED for candidate in run.candidates)
+    campaign = run.native.solve_team.campaign
+    assert campaign.accepted_candidate_id is None and not campaign.candidate_reviews
+    assert [signal["status"] for signal in campaign.signals] == ["partial", "partial"]
+    assert run.stop_reason == "Solve concluded with partial results; the problem is not accepted as solved"
+    assert run.iteration == 6
 
 
 @pytest.mark.parametrize("behavior", ["malformed", "no_milestone"])
@@ -319,7 +376,7 @@ def test_incomplete_milestone_keeps_full_answer_and_continues(
 ):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", behavior)
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == State.PAUSED and run.iteration == 2
     assert run.native.solver_session_id
     for entry in run.native.history:
@@ -328,55 +385,65 @@ def test_incomplete_milestone_keeps_full_answer_and_continues(
         assert "Stale" in run.native.checkpoint_error
     else:
         assert "Missing milestone" in run.native.checkpoint_error
-        second = store.run_dir(run.id) / run.native.history[1]["answer"]
-        assert "do not repeat completed research" in second.with_name("prompt.md").read_text()
+        assert "do not repeat completed research" in prompt_of(store, run, run.native.history[1])
+
+
+def test_team_worker_is_told_to_correct_its_own_incomplete_milestone(store, native_config, monkeypatch):
+    monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "malformed")
+    native_config.budget.max_iterations = 5
+    engine = Orchestrator(store)
+    run = engine.drive(engine.create(native_config, problem(), workflow=Workflow.SOLVE).id)
+    assert run.state == State.COMPLETED, run.last_error
+    research = turns(run, "research")
+    assert len(research) == 2 and research[0]["session_id"] == research[1]["session_id"]
+    for entry in research:
+        assert "Stale" in entry["checkpoint_error"] and "milestone" not in entry
+        assert "mathematical derivations" in (store.run_dir(run.id) / entry["answer"]).read_text()
+    correction = prompt_of(store, run, research[1])
+    assert "its milestone needs correction: Stale milestone" in correction
+    # The supervisor sees an honest unsolved signal, and nothing was registered as a result.
+    signals = run.native.solve_team.campaign.signals
+    assert [signal["status"] for signal in signals] == ["unsolved", "unsolved"]
+    assert all("Stale" in signal["summary"] for signal in signals)
+    assert not run.candidates and run.stop_reason == "Solve concluded without a candidate proof"
 
 
 def test_codex_explicit_answer_milestone_avoids_repeating_research(store, native_config, monkeypatch):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "answer_milestone")
+    native_config.budget.max_iterations = 3
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem(), workflow=Workflow.SOLVE).id)
-    assert run.state == State.COMPLETED and run.iteration == 1
+    run = engine.drive(engine.create(native_config, problem(), workflow=Workflow.SOLVE).id)
+    # One research turn; the plan and the review of its complete claim are the other two calls.
+    assert run.state == State.COMPLETED and run.iteration == 3
+    research = turns(run, "research")
+    assert len(research) == 1 and research[0]["checkpoint_error"] is None
+    assert research[0]["milestone"]["kind"] == "candidate"
     assert run.candidates[0].proof == "A self-contained proof"
-    assert run.native.checkpoint_error is None
+    assert run.native.solve_team.campaign.accepted_candidate_id == run.candidates[0].id
+    assert run.native.checkpoint_error is None and run.last_error is None
 
 
-def test_interrupted_turn_preserves_all_visible_work_without_accepting_a_proof(
+def test_interrupted_turn_preserves_all_visible_work_without_accepting_a_result(
     store, native_config, monkeypatch,
 ):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "visible_then_slow")
     native_config.backend.native_turn_timeout_seconds = 1
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
-    assert run.state == State.PAUSED and not run.candidates
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
+    assert run.state == State.PAUSED and not run.shortlist and not run.candidates
     entry = run.native.history[-1]
     assert entry["status"] == "INTERRUPTED" and "milestone" not in entry
     saved = (store.run_dir(run.id) / entry["answer"]).read_text()
     assert "First complete lemma." in saved and "Second complete derivation." in saved
-    # Switching to another transport imports the full saved visible work, even after a timeout.
-    resumed = engine.resume(run.id, mode="manual", message="Continue the two saved derivations")
+    # A resumed turn keeps the conversation and finds the full saved visible work in its workspace.
+    resumed = engine.resume(run.id, message="Continue the two saved derivations")
+    assert resumed.native.solver_session_id == run.native.solver_session_id
     prompt = (store.run_dir(resumed.id) / resumed.prompt_path).read_text()
-    assert "First complete lemma." in prompt and "Second complete derivation." in prompt
-
-
-def test_manual_accepts_markdown_without_json_and_supports_steering(store):
-    engine = Orchestrator(store)
-    run = engine.drive(engine.create(Config(), demo_problem(), mode="manual").id)
-    assert run.execution == "native" and run.state == State.WAITING_FOR_USER
-    run = engine.submit(run.id, "## 引理\n\n先证明归纳步骤。$n^2 + 2n + 1 = (n+1)^2$。")
-    assert run.iteration == 1 and run.usage.unknown_calls == 1
-    assert run.state == State.WAITING_FOR_USER
-    run = engine.resume(run.id, message="接下来检查边界情况")
-    assert "接下来检查边界情况" in (store.run_dir(run.id) / run.prompt_path).read_text()
-
-
-def test_invalid_manual_milestone_is_transactional(store):
-    engine = Orchestrator(store)
-    run = engine.drive(engine.create(Config(), demo_problem(), mode="manual").id)
-    before = store.load(run.id).model_dump()
-    with pytest.raises(ValueError, match="Stale"):
-        engine.submit(run.id, 'An answer\n```matharcs\n{"run_id":"other","task_id":"x"}\n```')
-    assert store.load(run.id).model_dump() == before
+    assert "Additional user direction:\nContinue the two saved derivations" in prompt
+    assert "research-history/" in prompt
+    history = (store.run_dir(run.id) / "workspace/research-history" / f"{entry['task_id']}.md").read_text()
+    assert "First complete lemma." in history and "Second complete derivation." in history
+    assert "resume" in commands(store, resumed)[-1]
 
 
 def test_completed_native_research_can_be_extended_in_same_session(
@@ -384,29 +451,30 @@ def test_completed_native_research_can_be_extended_in_same_session(
 ):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "three_tasks")
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem(), workflow=Workflow.SOLVE).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == State.COMPLETED
     session = run.native.solver_session_id
     resumed = engine.resume(run.id, message="Investigate a generalization")
     assert resumed.state == State.COMPLETED and resumed.iteration == 2
     assert resumed.native.solver_session_id == session
     assert "resume" in commands(store, resumed)[-1]
+    assert "Investigate a generalization" in prompt_of(store, resumed, resumed.native.history[-1])
 
 
 def test_native_rate_limit_is_not_retried_or_switched(store, native_config, monkeypatch):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "rate")
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == State.RATE_LIMITED and run.iteration == 1
     assert run.native.solver_session_id and run.usage.unknown_calls == 1
-    assert run.mode == "work" and len(commands(store, run)) == 1
+    assert run.mode == "codex" and len(commands(store, run)) == 1
 
 
 def test_native_unknown_usage_stops_token_limited_run(store, native_config, monkeypatch):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "no_usage")
     native_config.budget.max_input_tokens = 100
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == State.PAUSED and run.iteration == 1
     assert "unknown" in run.stop_reason
 
@@ -414,7 +482,7 @@ def test_native_unknown_usage_stops_token_limited_run(store, native_config, monk
 def test_stop_records_native_session_before_completion(store, native_config, monkeypatch):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "slow")
     engine = Orchestrator(store)
-    run = engine.create(native_config, demo_problem(), workflow=Workflow.SOLVE)
+    run = engine.create(native_config, workflow=Workflow.FIND)
     thread = threading.Thread(target=engine.drive, args=(run.id,))
     thread.start()
     deadline = time.monotonic() + 4
@@ -445,7 +513,7 @@ def test_receipt_recovery_does_not_repeat_native_model_call(store, native_config
 
     monkeypatch.setattr(NativeRunner, "queue", crash_once)
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == State.PAUSED and run.native.active_attempt
     run = engine.resume(run.id)
     assert run.iteration == 1 and len(run.native.history) == 1
@@ -473,30 +541,23 @@ def test_no_silent_replacement_of_native_sessions(tmp_path, native_config, monke
     assert "session" in result.error.lower()
 
 
-def test_workspace_symlink_cannot_redirect_harness_writes(store):
-    engine = Orchestrator(store)
-    run = engine.create(Config(), demo_problem())
+@pytest.mark.parametrize("workflow", [Workflow.SOLVE, Workflow.FIND])
+def test_workspace_symlink_cannot_redirect_harness_writes(store, workflow):
+    backend = TeamBackend()
+    engine = Orchestrator(store, backend)
+    run = engine.create(Config(), problem() if workflow == Workflow.SOLVE else None, workflow=workflow)
     workspace = store.run_dir(run.id) / "workspace"
     workspace.mkdir()
     outside = store.root / "untouched.json"
     outside.write_text("keep")
-    (workspace / "problem.json").symlink_to(outside)
+    # The first file the harness projects for a Solve worker, and for a Find assistant.
+    name = "problem.json" if workflow == Workflow.SOLVE else "milestone.schema.json"
+    (workspace / name).symlink_to(outside)
     run = engine.drive(run.id)
     assert run.state == State.FAILED
     assert outside.read_text() == "keep"
-
-
-def test_direct_prompt_cli_and_old_checkpoint_compatibility(tmp_path):
-    result = CliRunner().invoke(
-        app,
-        ["--root", str(tmp_path), "run", "--backend", "manual", "--prompt", "请研究一个数学问题"],
-    )
-    assert result.exit_code == 0, result.output
-    assert "Execution: native" in result.output and "response.md" in result.output
-    old = Run(id="run-123456789012", mode="work").model_dump(mode="json")
-    old.pop("execution")
-    old.pop("native")
-    assert Run.model_validate_json(json_text(old)).execution == "structured"
+    # No agent ever worked in the redirected workspace.
+    assert [call["author"] for call in backend.calls] == (["supervisor"] if workflow == Workflow.SOLVE else [])
 
 
 def test_runtime_metadata_reports_actual_settings_only_from_matching_session(tmp_path, monkeypatch):
@@ -526,28 +587,12 @@ def test_runtime_metadata_reports_actual_settings_only_from_matching_session(tmp
     assert backend.session_runtime("22222222-2222-4222-8222-222222222222") == {}
 
 
-def test_chat_feedback_is_imported_when_returning_to_work(store, native_config):
-    native_config.budget.max_iterations = 1
-    engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
-    session = run.native.solver_session_id
-    native_config.budget.max_iterations = 3
-    run = engine.resume(run.id, mode="manual", config=native_config)
-    assert "Full ordinary Markdown" in (store.run_dir(run.id) / run.prompt_path).read_text()
-    run = engine.submit(run.id, "CHAT_ONLY_NEW_LEMMA: the boundary n=0 requires the empty sum.")
-    run = engine.resume(run.id, mode="work")
-    assert run.iteration == 3 and run.native.solver_session_id == session
-    last = run.native.history[-1]
-    prompt = (store.run_dir(run.id) / last["answer"]).with_name("prompt.md").read_text()
-    assert "CHAT_ONLY_NEW_LEMMA" in prompt
-
-
 def test_native_turn_limit_preserves_a_resumable_session(store, native_config, monkeypatch):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "slow")
     native_config.backend.native_turn_timeout_seconds = 0.4
     engine = Orchestrator(store)
     started = time.monotonic()
-    run = engine.drive(engine.create(native_config, demo_problem()).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert time.monotonic() - started < 3
     assert run.state == State.PAUSED and run.native.solver_session_id
     assert run.usage.unknown_calls == 1
@@ -590,17 +635,17 @@ def test_new_direction_survives_recovery_of_older_completion(store, native_confi
 
     monkeypatch.setattr(NativeRunner, "queue", crash_once)
     engine = Orchestrator(store)
-    run = engine.drive(engine.create(native_config, demo_problem(), workflow=Workflow.SOLVE).id)
+    run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.native.active_attempt
     run = engine.resume(run.id, message="NEW_DIRECTION_AFTER_CRASH")
     assert run.state == State.COMPLETED and run.iteration == 2
     assert len(commands(store, run)) == 2  # Old receipt replayed; only the new direction invoked.
-    path = store.run_dir(run.id) / run.native.history[-1]["answer"]
-    assert "NEW_DIRECTION_AFTER_CRASH" in path.with_name("prompt.md").read_text()
+    assert "NEW_DIRECTION_AFTER_CRASH" in prompt_of(store, run, run.native.history[-1])
+    assert "NEW_DIRECTION_AFTER_CRASH" not in prompt_of(store, run, run.native.history[0])
 
 
-@pytest.mark.parametrize("workflow", [Workflow.FIND, Workflow.SOLVE, Workflow.VERIFY])
-def test_three_standalone_tasks_use_codex(store, native_config, monkeypatch, workflow):
+@pytest.mark.parametrize("workflow", list(Workflow))
+def test_every_workflow_runs_codex_in_the_isolated_account(store, native_config, monkeypatch, workflow):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "three_tasks")
     local_home = store.root / "local-codex"
     local_home.mkdir()
@@ -611,36 +656,61 @@ def test_three_standalone_tasks_use_codex(store, native_config, monkeypatch, wor
     monkeypatch.setenv("CODEX_HOME", str(local_home))
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-forward")
     monkeypatch.setenv("MATHARCS_FAKE_ENV_LOG", str(log))
-    native_config.backend.mode = "codex"
+    native_config.budget.max_iterations = 3
     engine = Orchestrator(store)
-    kwargs = {"workflow": workflow}
-    if workflow != Workflow.FIND:
-        kwargs["problem"] = demo_problem()
-    if workflow == Workflow.VERIFY:
-        kwargs["proof"] = "A test proof"
-    run = engine.drive(engine.create(native_config, **kwargs).id)
-    assert run.state == State.COMPLETED and run.iteration == 1
-    assert len(commands(store, run)) == 1
+    if workflow == Workflow.FIND:
+        created = engine.create(native_config, workflow=workflow)
+    elif workflow == Workflow.SOLVE:
+        created = engine.create(native_config, problem(), workflow=workflow)
+    elif workflow == Workflow.FORMALIZE:
+        fake_lean(monkeypatch)  # The controller's check is scripted; the formalizer is the CLI.
+        created = engine.formalize(native_config, problem=problem(), proof="By induction on n.")
+    else:
+        from matharcs.organize import pdf
+
+        def no_renderer(*args, **kwargs):
+            raise pdf.PDFRenderError("PDF rendering is outside this fixture.")
+
+        monkeypatch.setattr(pdf, "render_pdf", no_renderer)
+        scripted = Orchestrator(store, TeamBackend())  # A saved result to write up; no CLI call.
+        source = scripted.drive(scripted.create(native_config, problem(), workflow=Workflow.SOLVE).id)
+        created = engine.organize(native_config, source.id)
+    run = engine.drive(created.id)
+    # A team spends a plan and a review around its one research turn.
+    calls = 3 if workflow.team else 1
+    assert run.state == State.COMPLETED, run.last_error
+    assert run.iteration == calls and len(commands(store, run)) == calls
     entries = [json.loads(line) for line in log.read_text().splitlines()]
     isolated_home = store.root / ".matharcs" / "codex-home"
-    assert len(entries) == 4
+    # Version, login status and help probes precede each execution.
+    assert len(entries) == 4 * calls
     assert all(entry["home"] == str(isolated_home) for entry in entries)
     assert all(not entry["api_key_present"] for entry in entries)
     assert list((isolated_home / "sessions").glob("*.jsonl"))
     assert not (local_home / "sessions").exists()
     assert credential.read_bytes() == before
     assert os.environ["CODEX_HOME"] == str(local_home)
-    assert 'cli_auth_credentials_store="file"' in commands(store, run)[0]
+    assert all('cli_auth_credentials_store="file"' in command for command in commands(store, run))
+    campaign = run.native.solve_team.campaign
     if workflow == Workflow.FIND:
         assert run.shortlist[0].id == "fixture-problem"
         assert store.load_problem("fixture-problem") == run.problem
         assert not run.candidates
     elif workflow == Workflow.SOLVE:
-        assert run.candidates[0].level == Level.CANDIDATE
-        assert not run.candidates[0].reviews
+        assert run.candidates[0].level == Level.TEAM_ACCEPTED and run.candidates[0].formal is None
+        assert campaign.accepted_candidate_id == run.candidates[0].id
+        assert run.native.solver_session_id is None  # Each worker keeps its own conversation.
+        assert UUID(run.native.solve_team.workers["primary"].session_id)
+    elif workflow == Workflow.FORMALIZE:
+        assert run.candidates[0].level == Level.KERNEL_CHECKED
+        assert [item.path for item in run.candidates[0].formal.files] == ["formal/Main.lean"]
+        assert campaign.accepted_candidate_id == run.candidates[0].id
     else:
-        assert run.candidates[0].reviews[0].verdict == "INCONCLUSIVE"
-        assert run.native.solver_session_id is None
+        assert set(run.organization_report.translations) == {"en"} and run.organization_report.markdown
+        # An editorial session never inherits another conversation's memories.
+        assert "features.memories=false" in commands(store, run)[0]
+    if workflow != Workflow.ORGANIZE:
+        assert not any(c.startswith("features.memories=") for command in commands(store, run) for c in command)
 
 
 def test_old_shared_session_is_not_resumed_or_copied(tmp_path, native_config, monkeypatch):

@@ -28,4 +28,8 @@ htmlcov/
 /docs/test-results.txt
 # Local experiment and per-run audit summaries.
 /audits/
+# A Mathlib checkout placed in the workspace, and Lean build outputs.
+/mathlib4/
+.lake/
+*.olean
 .DS_Store

@@ -7,23 +7,23 @@ import pytest
 from test_solve_campaign import CampaignBackend, theorem
 
 from matharcs.config import BackendConfig, Config
-from matharcs.models import Problem, State, Workflow
-from matharcs.providers.agent_roster import AgentRoster
+from matharcs.models import Level, Problem, State, Workflow
 from matharcs.providers.credentials import known_credential_env_names
+from matharcs.providers.pool import AgentPool, assign
 from matharcs.runtime import budget
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.solve.attempts import bounded_backend
 from matharcs.solve.routes import attempt_config, route_fingerprint, validate_resume_routes
 from matharcs.storage.core import atomic_write, json_text
-from matharcs.web.agent_roster import AgentConnections
 from matharcs.web.jobs import BusyError
+from matharcs.web.pool import AgentConnections
 from matharcs.web.service import WebService
 
 
 def dedicated_config():
     return Config.model_validate({
         "solve": {
-            "coordination": "supervised", "parallel_agents": 4,
+            "parallel_agents": 4,
             "supervisor_backend": {"mode": "codex", "model": "supervisor-test"},
             "agent_slots": [{"id": f"research-{i}", "backend": {
                 "mode": "codex", "codex_auth": "api_key", "model": "research-test",
@@ -51,8 +51,8 @@ def test_supervisor_deadline_is_explicit_and_can_allow_long_reviews(store, timeo
         assert call["timeout"] == (float("inf") if timeout is None else timeout)
         expected = "No per-call supervision deadline" if timeout is None else f"{timeout}-second deadline"
         assert expected in call["prompt"]
-        assert "defer their formal review opinions to the next snapshot" in call["prompt"]
-    assert not run.candidates[-1].reviews
+        assert "defer later arrivals to the next snapshot" in call["prompt"]
+    assert run.candidates[-1].level == Level.TEAM_ACCEPTED
 
 
 def test_rejected_partial_acceptance_preserves_feedback_for_resume(store):
@@ -91,7 +91,10 @@ def test_rejected_partial_acceptance_preserves_feedback_for_resume(store):
     assert "without repeating the entire mathematical audit" in correction_prompt
     assert "sound PARTIAL or CONDITIONAL" in correction_prompt
     assert not resumed.native.solve_team.campaign.accepted_candidate_id
-    assert not resumed.candidates[-1].reviews
+    reviews = resumed.native.solve_team.campaign.candidate_reviews
+    # The refused acceptance left no record; only the corrected opinions were saved.
+    assert reviews and {review["verdict"] for review in reviews} == {"needs_work"}
+    assert resumed.candidates[-1].level == Level.CLAIMED
 
 
 def test_dedicated_supervision_reviews_four_busy_researchers_then_drains(store, monkeypatch):
@@ -128,7 +131,7 @@ def test_dedicated_supervision_reviews_four_busy_researchers_then_drains(store, 
             observed.append((self.settings, "global supervision" in prompt, directory))
             return delegate.invoke_native(prompt, directory, workspace, timeout, **kwargs)
 
-    monkeypatch.setattr("matharcs.solve.attempts.research_backend",
+    monkeypatch.setattr("matharcs.runtime.orchestrator.research_backend",
                         lambda settings, root: CapturingBackend(settings))
     config = dedicated_config()
     config.solve.board_review_interval_seconds = 0.01
@@ -140,7 +143,8 @@ def test_dedicated_supervision_reviews_four_busy_researchers_then_drains(store, 
     assert inspected.is_set() and delegate.research_turns == 4
     assert run.native.solve_team.campaign.closed
     assert not run.native.solve_team.campaign.accepted_candidate_id
-    assert all(not candidate.reviews for candidate in run.candidates)
+    assert len(run.candidates) == 4 and all(candidate.level == Level.CLAIMED for candidate in run.candidates)
+    assert set(run.native.solve_team.workers) == {"primary", "slot-research-2", "slot-research-3", "slot-research-4"}
     assert run.usage.measured_calls == len(observed)
     assert run.native.solve_team.supervisor_usage.measured_calls == sum(s for _, s, _ in observed)
     assert config.solve.invocation_limit == 5
@@ -163,14 +167,11 @@ def test_dedicated_supervision_reviews_four_busy_researchers_then_drains(store, 
 
 
 @pytest.mark.parametrize("changes,error", [
-    ({"coordination": "allocation"}, "supervised Solve"),
-    ({"agent_slots": []}, "configured researcher slots"),
-    ({"supervisor_backend": {"mode": "manual"}}, "native Codex"),
+    ({"agent_slots": []}, "requires pinned team seats"),
+    ({"supervisor_backend": {"mode": "manual"}}, "Manual handoff was removed"),
     ({"supervisor_backend": {"mode": "chat", "codex_identity": "supervisor"}}, "cannot select"),
-    ({"supervisor_backend": {"mode": "codex", "codex_auth": "api_key",
-                             "codex_identity": "research-1"}}, "separate Codex"),
 ])
-def test_dedicated_supervision_rejects_ambiguous_or_shared_routes(changes, error):
+def test_dedicated_supervision_rejects_ambiguous_routes(changes, error):
     data = dedicated_config().model_dump()
     data["solve"].update(changes)
     with pytest.raises(ValueError, match=error):
@@ -181,33 +182,33 @@ def test_saved_supervisor_route_cannot_fall_back_or_move_account():
     config = dedicated_config()
     attempt = {"role": "supervision", "route_kind": "supervisor", "slot_id": None,
                "route_sha256": route_fingerprint(config.solve.supervisor_backend)}
-    selected = attempt_config(config, attempt)
+    selected = attempt_config(config, attempt, config.solve)
     assert selected.backend == config.solve.supervisor_backend
     assert config.backend != selected.backend
     changed = config.model_copy(deep=True)
     changed.solve.supervisor_backend.codex_identity = "other"
     with pytest.raises(ValueError, match="route changed"):
-        attempt_config(changed, attempt)
+        attempt_config(changed, attempt, changed.solve)
     with pytest.raises(ValueError, match="supervisor account and model"):
-        validate_resume_routes(config, changed)
+        validate_resume_routes(config, changed, Workflow.SOLVE)
     changed.solve.supervisor_backend = None
     with pytest.raises(ValueError, match="unavailable"):
-        attempt_config(changed, attempt)
+        attempt_config(changed, attempt, changed.solve)
     with pytest.raises(ValueError, match="shared supervisor"):
-        attempt_config(config, {"role": "supervision", "slot_id": "research-1"})
+        attempt_config(config, {"role": "supervision", "slot_id": "research-1"}, config.solve)
     with pytest.raises(ValueError, match="incomplete"):
-        attempt_config(config, {"role": "supervision", "route_kind": "supervisor"})
+        attempt_config(config, {"role": "supervision", "route_kind": "supervisor"}, config.solve)
     with pytest.raises(ValueError, match="unavailable"):
-        attempt_config(config, {**attempt, "role": "research"})
+        attempt_config(config, {**attempt, "role": "research"}, config.solve)
 
 
-def test_api_supervisor_obeys_zero_cost_restriction(store):
+def test_api_supervisor_obeys_the_api_billing_restriction(store):
     config = dedicated_config()
     for slot in config.solve.agent_slots:
         slot.backend.codex_auth = "chatgpt"
     config.solve.supervisor_backend.codex_auth = "api_key"
-    config.budget.max_external_cost_usd = 0
-    with pytest.raises(ValueError, match="max_external_cost_usd"):
+    config.budget.allow_api_billing = False
+    with pytest.raises(ValueError, match="allow_api_billing"):
         Orchestrator(store).create(config, Problem(id="test", title="Test", statement="Test"),
                                    workflow=Workflow.SOLVE)
     assert not store.list_runs()
@@ -225,7 +226,7 @@ def test_supervisor_key_is_excluded_from_research_environment(store, monkeypatch
     assert "synthetic-supervisor-secret" not in str(backend.authentication_overrides())
 
 
-def test_supervisor_provider_is_resolved_and_roster_can_be_applied():
+def test_supervisor_provider_is_resolved_and_inline_routes_are_pinned_as_written():
     data = dedicated_config().model_dump()
     data["model_providers"] = {"other": {"label": "Other", "chat": {
         "api_key_env": "SUPERVISOR_CREDENTIAL", "base_url": "https://example.invalid/v1", "tools": [],
@@ -234,9 +235,10 @@ def test_supervisor_provider_is_resolved_and_roster_can_be_applied():
     config = Config.model_validate(data)
     assert config.solve.supervisor_backend.mode == "chat"
     assert config.solve.supervisor_backend.api_key_env_name == "SUPERVISOR_CREDENTIAL"
-    resolved = AgentRoster(slots=config.solve.agent_slots).apply(config)
+    resolved = assign(config, Workflow.SOLVE, AgentPool(config))
     assert resolved.solve.supervisor_backend == config.solve.supervisor_backend
     assert resolved.solve.agent_slots == config.solve.agent_slots
+    assert resolved.backend == config.solve.agent_slots[0].backend  # Seat 1 is the primary route.
 
 
 def test_running_dedicated_supervisor_blocks_only_its_account_changes(store, monkeypatch):
@@ -252,24 +254,44 @@ def test_running_dedicated_supervisor_blocks_only_its_account_changes(store, mon
     service.ensure_account_change_allowed("research-1")  # API routes do not use subscription auth.
 
 
-def test_web_preflight_checks_supervisor_before_research_slots(store, monkeypatch):
+def test_web_preflight_checks_every_research_seat_and_the_supervisor(store, monkeypatch):
     from matharcs.providers.codex import NativeWorkBackend
 
     config = dedicated_config()
-    checked = []
+    checked, logins = [], []
+    signed_in = {"available": True, "authenticated": True, "account": {"type": "chatgpt"}}
 
     def inspect(backend):
         checked.append(backend.config.model_copy(deep=True))
         assert {"RESEARCH_KEY_A", "RESEARCH_KEY_B"} <= backend.identity.excluded_env
         return {"available": True}
 
-    monkeypatch.setattr(NativeWorkBackend, "check", inspect)
-    connections = AgentConnections(WebService(store.root))
-    connections.ensure_ready(config)
-    assert checked[0] == config.solve.supervisor_backend
-    assert len(checked) == 5
-    assert checked[1:] == [slot.backend for slot in config.solve.agent_slots]
+    class ScriptedLogin:
+        """The supervisor's ChatGPT login; no account process is started."""
 
+        def __init__(self, command, **options):
+            self.excluded_env = options["excluded_env"]
+            logins.append(options)
+
+        def status(self):
+            return signed_in
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(NativeWorkBackend, "check", inspect)
+    connections = AgentConnections(WebService(store.root), account_factory=ScriptedLogin)
+    routes = connections.ensure_ready(config, "solve")
+    seats = [slot.backend for slot in config.solve.agent_slots]
+    # API-key seats are checked through the CLI; the subscription supervisor through its login.
+    assert checked == seats
+    assert [login["profile"] for login in logins] == [None]
+    assert {"RESEARCH_KEY_A", "RESEARCH_KEY_B"} <= set(logins[0]["excluded_env"])
+    assert routes == [*seats, config.solve.supervisor_backend]
+
+    signed_in["authenticated"] = False
+    with pytest.raises(ValueError, match="Agent Supervisor: sign in with ChatGPT"):
+        connections.ensure_ready(config, "solve")
     monkeypatch.setattr(NativeWorkBackend, "check", lambda backend: (_ for _ in ()).throw(ValueError("Missing login")))
-    with pytest.raises(ValueError, match="Supervisor: Missing login"):
-        connections.ensure_ready(config)
+    with pytest.raises(ValueError, match="Agent research-1: Missing login"):
+        connections.ensure_ready(config, "solve")

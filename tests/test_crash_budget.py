@@ -4,14 +4,18 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from test_solve_continuation import ScriptedBackend, candidate, problem
+from test_solve_continuation import PARTIAL, ScriptedBackend, candidate, problem, research
 
 from matharcs.config import Config
-from matharcs.models import CandidateInput, State, Workflow
+from matharcs.models import CandidateInput, Level, State, Workflow
 from matharcs.runtime import budget
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.storage.core import atomic_write, json_text
 from matharcs.web.service import WebService
+
+
+class HostDown(BaseException):
+    """The machine went away mid-turn: no handler runs and nothing is settled."""
 
 
 @pytest.fixture
@@ -22,15 +26,22 @@ def crashed(store, monkeypatch):
     monkeypatch.setattr("matharcs.runtime.native.now", lambda: current.isoformat())
     config = Config()
     config.budget.max_wall_time_minutes = 10
-    config.budget.max_iterations = 2
+    config.budget.max_iterations = 5
     config.budget.solve_until_budget_exhausted = True
-    engine = Orchestrator(store)
+
+    def die(_):
+        raise HostDown
+
+    # The supervisor planned, and the worker's conversation had started, when the host died.
+    engine = Orchestrator(store, ScriptedBackend(candidate(), on_call=die))
     run = engine.create(config, problem(), workflow=Workflow.SOLVE)
+    with pytest.raises(HostDown):
+        engine.drive(run.id)
+    run = store.load(run.id)
+    assert run.state == State.SOLVING and run.active_since and run.iteration == 1
+    assert [attempt["worker_id"] for attempt in run.native.solve_team.active_attempts] == ["primary"]
     run.active_since = start.isoformat()
     run.elapsed_seconds = 60
-    run.state = State.SOLVING
-    run.native.solver_session_id = "test-solve-session"
-    run.native.active_attempt = "tasks/task-crashed/attempt-crashed"
     engine._candidate(run, CandidateInput.model_validate(candidate()["candidate"]))
     store.save(run, "test_crash")
     resources = {
@@ -52,18 +63,25 @@ def test_resume_after_host_restart_preserves_session_results_and_remaining_budge
     assert len(backend.calls) == 1
     assert observed_errors == [None]
     assert backend.calls[0]["session"] == "test-solve-session"
-    assert backend.calls[0]["timeout"] == pytest.approx(120, abs=0.01)
+    # Seven sampled minutes were spent, not twenty hours: two minutes of the ten remain.
+    assert "about 120 active seconds" in backend.calls[0]["prompt"]
+    assert "Continue the same problem after restart." in backend.calls[0]["prompt"]
     assert result.elapsed_seconds == 480
     assert result.active_since is None
-    assert result.stop_reason == "Iteration budget reached"
-    assert result.native.history[0]["status"] == "INTERRUPTED"
-    assert result.iteration == 2 and result.usage.unknown_calls == 1
+    assert result.state == State.COMPLETED and result.stop_reason == PARTIAL
+    interrupted = research(result)[0]
+    assert interrupted["status"] == "INTERRUPTED" and "milestone" not in interrupted
+    signals = result.native.solve_team.campaign.signals
+    assert signals[0]["status"] == "unsolved"
+    assert signals[0]["summary"] == "Recovered an interrupted team attempt; usage unknown"
+    # The plan, the lost turn (charged as unknown), its review, one more turn and the closing review.
+    assert result.iteration == 5 and result.usage.unknown_calls == 1
+    assert result.native.solve_team.workers["primary"].turns == 2
     assert len(result.candidates) == 2 and saved.read_bytes() == original
     # Interrupted work was not silently accepted as a completed proof.
-    assert all(not item.reviews for item in result.candidates)
-    from test_resume_errors import recorded_errors
-
-    assert "Recovered an interrupted native attempt; its token usage is unknown" in recorded_errors(store, run.id)
+    assert all(item.level == Level.CLAIMED for item in result.candidates)
+    assert result.native.solve_team.campaign.accepted_candidate_id is None
+    assert not result.native.solve_team.active_attempts
 
 
 def test_idle_web_clock_stops_at_observed_time_without_mutating_checkpoint(store, crashed, monkeypatch):
@@ -92,12 +110,13 @@ def test_idle_web_clock_stops_at_observed_time_without_mutating_checkpoint(store
 ])
 def test_invalid_or_other_execution_samples_do_not_reset_time(crashed, change):
     _, run, resources = crashed
+    assert budget.interrupted_elapsed(run, resources) == 480
     assert budget.interrupted_elapsed(run, {**resources, **change}) is None
 
 
-@pytest.mark.parametrize("mode,execution", [("chat", "native"), ("codex", "structured")])
-def test_remote_or_legacy_execution_keeps_its_existing_accounting(crashed, mode, execution):
+def test_remote_execution_keeps_its_existing_accounting(crashed):
     _, run, resources = crashed
     run = deepcopy(run)
-    run.mode, run.execution = mode, execution
+    # A hosted response may still be running after the local worker died.
+    run.mode = "chat"
     assert budget.interrupted_elapsed(run, resources) is None

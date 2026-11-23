@@ -1,63 +1,107 @@
-"""Find, Solve, and composed pipeline commands."""
+"""The four workflows, and the Solve → Formalize chain."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated
 
 import typer
 
 from matharcs.cli.common import (
-    BackendOption,
+    AgentOption,
+    AgentsOption,
+    CallsOption,
+    DirectionOption,
     EffortOption,
-    Execution,
     ModelOption,
-    ReasoningModeOption,
-    RoundsOption,
+    ReportLanguage,
+    SupervisorOption,
     TimeOption,
+    apply_budget,
+    create_solve,
     friendly,
-    research_options,
-    research_problem,
     resources,
+    seats,
     start_task,
 )
-from matharcs.models import Workflow
+from matharcs.models import State, Workflow
 from matharcs.runtime.orchestrator import Orchestrator
 
 
 @friendly
-def run(
+def solve(
     ctx: typer.Context,
-    mode: BackendOption = None,
-    execution: Annotated[
-        Execution | None, typer.Option(help="Native research or legacy structured protocol")
+    prompt: Annotated[str | None, typer.Option(help="The mathematical problem, in your own words")] = None,
+    problem: Annotated[str | None, typer.Option(help="Saved problem ID")] = None,
+    from_find: Annotated[
+        str | None, typer.Option(help="Find run whose dossier accompanies the chosen --problem")
     ] = None,
-    prompt: Annotated[
-        str | None, typer.Option(help="Direct research request, in your own words")
-    ] = None,
+    agents: AgentsOption = None,
+    supervisor: SupervisorOption = None,
     model: ModelOption = None,
     reasoning_effort: EffortOption = None,
-    reasoning_mode: ReasoningModeOption = None,
-    problem: Annotated[str, typer.Option()] = "auto",
-    source: Annotated[str | None, typer.Option(help="Preferred source URL for discovery")] = None,
-    budget_time: Annotated[
-        str | None, typer.Option(help="Active wall time, e.g. 3h or 60s")
-    ] = None,
-    max_iterations: Annotated[int | None, typer.Option(min=1)] = None,
+    budget_time: TimeOption = None,
+    max_calls: CallsOption = None,
+    max_groups: Annotated[int | None, typer.Option(min=1, max=32, help="Cap on active research groups")] = None,
+    full_budget: Annotated[
+        bool, typer.Option("--full-budget", help="Keep researching until the time limit, even after an accepted proof")
+    ] = False,
+    message: DirectionOption = None,
 ):
-    """Run the full find → solve → verify pipeline using the selected agent backend."""
+    """Reasoning and collaborative solving: a supervised team works on one problem."""
     store, config = resources(ctx)
-    research_options(
-        config,
-        mode,
-        model,
-        reasoning_effort,
-        budget_time,
-        max_iterations,
-        reasoning_mode=reasoning_mode,
+    apply_budget(config, budget_time, max_calls)
+    if max_groups is not None:
+        config.solve.max_groups = max_groups
+    if full_budget:
+        config.budget.solve_until_budget_exhausted = True
+    selection = dict(agents=seats(agents), supervisor=supervisor, model=model,
+                     reasoning_effort=reasoning_effort, direction=message)
+    engine = Orchestrator(store)
+    if from_find:
+        if prompt is not None or problem is None:
+            raise ValueError("Use --from-find with an explicit --problem from its shortlist")
+        run = engine.solve_discovered(config, from_find, problem, **selection)
+    else:
+        run = create_solve(engine, config, store, problem, prompt, **selection)
+    start_task(store, run)
+
+
+@friendly
+def formalize(
+    ctx: typer.Context,
+    from_run: Annotated[
+        str | None, typer.Option(help="Solve run whose accepted (or latest) proof to formalize")
+    ] = None,
+    candidate: Annotated[str | None, typer.Option(help="A specific candidate ID of that run")] = None,
+    problem: Annotated[str | None, typer.Option(help="Saved problem ID, instead of --from-run")] = None,
+    proof: Annotated[
+        Path | None, typer.Option(exists=True, dir_okay=False, help="Informal proof file for --problem")
+    ] = None,
+    agents: AgentsOption = None,
+    supervisor: SupervisorOption = None,
+    model: ModelOption = None,
+    reasoning_effort: EffortOption = None,
+    budget_time: TimeOption = None,
+    max_calls: CallsOption = None,
+    max_groups: Annotated[int | None, typer.Option(min=1, max=32, help="Cap on active groups")] = None,
+    message: DirectionOption = None,
+):
+    """Autoformalization: write Lean 4 sources for a result; the controller kernel-checks them."""
+    store, config = resources(ctx)
+    apply_budget(config, budget_time, max_calls)
+    if max_groups is not None:
+        config.formalize.max_groups = max_groups
+    if proof is not None and proof.stat().st_size > 100_000:
+        raise ValueError("The proof file exceeds 100 KB")
+    run = Orchestrator(store).formalize(
+        config, from_run=from_run, candidate_id=candidate,
+        problem=store.load_problem(problem) if problem else None,
+        proof=proof.read_text() if proof else None,
+        agents=seats(agents), supervisor=supervisor, model=model, reasoning_effort=reasoning_effort,
+        direction=message,
     )
-    if execution:
-        config.backend.execution = execution.value
-    start_task(store, config, problem=research_problem(store, problem, prompt), source=source)
+    start_task(store, run)
 
 
 @friendly
@@ -71,87 +115,78 @@ def find(
         str | None, typer.Option(help="Preferred public problem list or source")
     ] = None,
     count: Annotated[int, typer.Option(min=1, max=50, help="Target shortlist size")] = 5,
-    mode: BackendOption = None,
+    agent: AgentOption = None,
     model: ModelOption = None,
     reasoning_effort: EffortOption = None,
-    reasoning_mode: ReasoningModeOption = None,
     budget_time: TimeOption = None,
-    max_iterations: RoundsOption = None,
+    max_calls: CallsOption = None,
 ):
-    """Find and rank public problems with status evidence; stop before solving."""
+    """Assistant: find and rank publicly stated problems with status evidence."""
     store, config = resources(ctx)
-    research_options(
-        config,
-        mode,
-        model,
-        reasoning_effort,
-        budget_time,
-        max_iterations,
-        reasoning_mode=reasoning_mode,
+    apply_budget(config, budget_time, max_calls)
+    run = Orchestrator(store).create(
+        config, workflow=Workflow.FIND, source=source, discovery_request=query,
+        discovery_count=count, agent=agent, model=model, reasoning_effort=reasoning_effort,
     )
-    start_task(
-        store,
-        config,
-        workflow=Workflow.FIND,
-        source=source,
-        discovery_request=query,
-        discovery_count=count,
-    )
+    start_task(store, run)
 
 
 @friendly
-def solve(
+def organize(
     ctx: typer.Context,
-    problem: Annotated[str, typer.Option(help="Imported or discovered problem ID")] = "auto",
-    prompt: Annotated[str | None, typer.Option(help="Direct mathematical research request")] = None,
-    from_find: Annotated[
-        str | None,
-        typer.Option(help="Find run whose selected problem and research dossier to carry forward"),
+    from_run: Annotated[str, typer.Option(help="Solve or Formalize run to write up")],
+    language: Annotated[
+        ReportLanguage,
+        typer.Option(help="Primary language; Chinese and English are always both produced"),
+    ] = ReportLanguage.zh,
+    instructions: Annotated[
+        str | None, typer.Option(help="Audience, emphasis or editorial requirements")
     ] = None,
-    mode: BackendOption = None,
+    agent: AgentOption = None,
     model: ModelOption = None,
     reasoning_effort: EffortOption = None,
-    reasoning_mode: ReasoningModeOption = None,
     budget_time: TimeOption = None,
-    max_iterations: RoundsOption = None,
-    parallel_agents: Annotated[
-        int | None,
-        typer.Option(
-            min=1,
-            max=32,
-            help="Maximum concurrent Solve researchers; supervision is separate overhead",
-        ),
-    ] = None,
-    max_groups: Annotated[
-        int | None,
-        typer.Option(
-            min=1,
-            max=32,
-            help="Maximum active Solve research groups; requires a configured researcher parallelism cap",
-        ),
-    ] = None,
+    max_calls: CallsOption = None,
 ):
-    """Explore a supplied problem and save candidate proofs for separate verification."""
+    """Assistant: write a paper-style manuscript (zh + en, Markdown/PDF) from saved research."""
     store, config = resources(ctx)
-    research_options(
-        config,
-        mode,
-        model,
-        reasoning_effort,
-        budget_time,
-        max_iterations,
-        reasoning_mode=reasoning_mode,
+    apply_budget(config, budget_time, max_calls)
+    run = Orchestrator(store).organize(
+        config, from_run, language=language.value, instructions=instructions,
+        agent=agent, model=model, reasoning_effort=reasoning_effort,
     )
-    if parallel_agents is not None:
-        config.solve.parallel_agents = parallel_agents
-    if max_groups is not None:
-        config.solve.max_groups = max_groups
-    if from_find:
-        if prompt is not None or problem == "auto":
-            raise ValueError("Use --from-find with an explicit --problem from its shortlist")
-        task = Orchestrator(store).solve_discovered(config, from_find, problem)
-        start_task(store, config, task=task)
-    else:
-        start_task(
-            store, config, workflow=Workflow.SOLVE, problem=research_problem(store, problem, prompt)
-        )
+    start_task(store, run)
+
+
+@friendly
+def run(
+    ctx: typer.Context,
+    prompt: Annotated[str | None, typer.Option(help="The mathematical problem, in your own words")] = None,
+    problem: Annotated[str | None, typer.Option(help="Saved problem ID")] = None,
+    agents: AgentsOption = None,
+    supervisor: SupervisorOption = None,
+    formalize_agents: Annotated[
+        str | None, typer.Option(help="Team seats for the Formalize stage; default: formalize.agents")
+    ] = None,
+    model: ModelOption = None,
+    reasoning_effort: EffortOption = None,
+    budget_time: Annotated[str | None, typer.Option(help="Active time for EACH stage, e.g. 3h")] = None,
+    max_calls: CallsOption = None,
+    message: Annotated[str | None, typer.Option(help="Direction for the Solve stage")] = None,
+):
+    """Solve, then formalize the accepted proof. Stops after Solve if no complete proof was accepted."""
+    store, config = resources(ctx)
+    apply_budget(config, budget_time, max_calls)
+    engine = Orchestrator(store)
+    solved = start_task(store, create_solve(
+        engine, config, store, problem, prompt,
+        agents=seats(agents), supervisor=supervisor, model=model, reasoning_effort=reasoning_effort,
+        direction=message,
+    ))
+    if solved.state != State.COMPLETED or not solved.native.solve_team.campaign.accepted_candidate_id:
+        typer.echo("Solve did not end with an accepted complete proof; nothing was formalized.")
+        return
+    start_task(store, engine.formalize(
+        config, from_run=solved.id, agents=seats(formalize_agents), model=model,
+        reasoning_effort=reasoning_effort,
+    ))

@@ -11,7 +11,10 @@ import pytest
 from test_solve_campaign import CampaignBackend, setup, theorem
 from test_web import serving
 
-from matharcs.models import SolveWorker, State
+from matharcs.config import Config
+from matharcs.models import Problem, SolveWorker, State, Workflow
+from matharcs.runtime.orchestrator import Orchestrator
+from matharcs.runtime.workflows import ACTIVE
 from matharcs.solve.board import Message, SolveBoard
 from matharcs.solve.board_tools import BoardTools
 from matharcs.solve.bulletin import events, navigation
@@ -151,9 +154,16 @@ def test_channels_are_opt_in_durable_and_concurrent(bulletin):
         board.event("a", "algebra", opening.model_copy(update={"summary": "Overwritten"}))
 
 
-def test_registry_marks_old_reports_without_changing_runtime(bulletin):
-    _, run, board, _ = bulletin
-    run.state = State.SOLVING
+@pytest.mark.parametrize("workflow", [Workflow.SOLVE, Workflow.FORMALIZE])
+def test_registry_marks_old_reports_without_changing_runtime(store, workflow):
+    config = Config()
+    config.formalize.lean.required = False  # Only the board registry is exercised here.
+    run = Orchestrator(store).create(
+        config, Problem(id="identity", title="Identity", statement=theorem()["statement"]), workflow=workflow)
+    board = SolveBoard(store, run.id)
+    # Both team workflows run the same campaign; a live attempt is live in either.
+    run.state = ACTIVE[run.phase]
+    assert run.state == (State.SOLVING if workflow == Workflow.SOLVE else State.FORMALIZING)
     run.native.solve_team.workers["a"] = SolveWorker(id="a", group="g", mode="peer", objective="Assigned direction")
     run.native.solve_team.active_attempts = [{"worker_id": "a", "task_id": "new", "role": "research", "group": "g"}]
     board.store.save(run, "fixture")
@@ -228,7 +238,7 @@ def test_browser_metadata_is_compact_and_archive_endpoints_are_run_scoped(bullet
     board.event("a", "g", BoardEvent(id="open", action="channel_open", summary="Discussion"))
     _, other = setup(board.store, CampaignBackend())
     with serving(WebService(board.store.root)) as (client, _):
-        value = client.get(f"/api/runs/{run.id}").json()["solve_team"]
+        value = client.get(f"/api/runs/{run.id}").json()["team"]
         assert "body" not in value["messages"][0] and value["messages"][0]["archived"]
         for action, reference in [("solve-message", key), ("solve-channel", "a:open")]:
             assert client.get(f"/api/runs/{run.id}/{action}", params={"key": reference}).status_code == 200

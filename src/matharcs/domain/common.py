@@ -22,37 +22,54 @@ def digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def validation_summary(error, root: str = "input") -> str:
+    """Where and why validation failed, without echoing the rejected value.
+
+    Pydantic's own text quotes its input, which can be a private endpoint or a credential.
+    """
+    return "; ".join(
+        f"{'.'.join(map(str, item['loc'])) or root}: {item['msg']}"
+        for item in error.errors(include_input=False, include_url=False)
+    )
+
+
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
+
+class Workflow(StrEnum):
+    """Two core team workflows and two single-agent assistants."""
+
+    SOLVE = "solve"
+    FORMALIZE = "formalize"
+    FIND = "find"
+    ORGANIZE = "organize"
+
+    @property
+    def team(self) -> bool:
+        return self in TEAM_WORKFLOWS
+
+
+TEAM_WORKFLOWS = frozenset({Workflow.SOLVE, Workflow.FORMALIZE})
 
 
 class Phase(StrEnum):
     FIND = "FIND"
     SOLVE = "SOLVE"
-    VERIFY = "VERIFY"
+    FORMALIZE = "FORMALIZE"
     ORGANIZE = "ORGANIZE"
     REPORT = "REPORT"
-
-
-class Workflow(StrEnum):
-    FIND = "find"
-    SOLVE = "solve"
-    VERIFY = "verify"
-    ORGANIZE = "organize"
-    PIPELINE = "pipeline"
 
 
 class State(StrEnum):
     CREATED = "CREATED"
     DISCOVERING = "DISCOVERING"
-    SELECTING = "SELECTING"
     SOLVING = "SOLVING"
-    VERIFYING = "VERIFYING"
+    FORMALIZING = "FORMALIZING"
     ORGANIZING = "ORGANIZING"
     REPORTING = "REPORTING"
     COMPLETED = "COMPLETED"
     PAUSED = "PAUSED"
-    WAITING_FOR_USER = "WAITING_FOR_USER"
     RATE_LIMITED = "RATE_LIMITED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
@@ -67,27 +84,15 @@ class OpenStatus(StrEnum):
 
 
 class Level(StrEnum):
-    CANDIDATE = "CANDIDATE"
-    SELF_CHECKED = "SELF_CHECKED"
-    PARTIALLY_VERIFIED = "PARTIALLY_VERIFIED"
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
-    EXPERT_REVIEWED = "EXPERT_REVIEWED"
+    """What the platform itself has established about one exact candidate version.
+
+    CLAIMED: an agent's own claim. TEAM_ACCEPTED: the supervisor reviewed these exact
+    bytes and their board prerequisites (an LLM opinion). KERNEL_CHECKED: the Lean
+    kernel replayed the submitted sources with only standard axioms (a machine fact
+    about the formal statement, never about its faithfulness to the informal one).
+    """
+
+    CLAIMED = "CLAIMED"
+    TEAM_ACCEPTED = "TEAM_ACCEPTED"
+    KERNEL_CHECKED = "KERNEL_CHECKED"
     REJECTED = "REJECTED"
-
-
-class Action(StrEnum):
-    REASON = "REASON"
-    SEARCH = "SEARCH"
-    DECOMPOSE = "DECOMPOSE"
-    PROPOSE_LEMMA = "PROPOSE_LEMMA"
-    PROVE_LEMMA = "PROVE_LEMMA"
-    TEST_CASES = "TEST_CASES"
-    FIND_COUNTEREXAMPLE = "FIND_COUNTEREXAMPLE"
-    RUN_CODE = "RUN_CODE"
-    FORMALIZE = "FORMALIZE"
-    REVISE = "REVISE"
-    CHANGE_STRATEGY = "CHANGE_STRATEGY"
-    SELECT_PROBLEM = "SELECT_PROBLEM"
-    SUBMIT_CANDIDATE = "SUBMIT_CANDIDATE"
-    REVIEW = "REVIEW"
-    STOP = "STOP"

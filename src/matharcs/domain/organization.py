@@ -19,21 +19,20 @@ class OrganizationContext(Model):
     problem_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     captured_at: str
     language: Literal["zh", "en"] = "zh"
-    # None preserves the output contract of historical single-language checkpoints.
-    report_languages: list[Literal["zh", "en"]] | None = None
+    report_languages: list[Literal["zh", "en"]] = Field(default_factory=lambda: ["zh", "en"])
     instructions: str | None = Field(default=None, max_length=30000)
     candidate_hashes: list[dict] = Field(default_factory=list)
     files: list[DiscoveryFile] = Field(default_factory=list)
     omitted: list[str] = Field(default_factory=list)
     lineage: list[dict] = Field(default_factory=list)
+    # Frozen evidence facts of each source task; the manuscript's evidence statement reads only these.
+    evidence: list[dict] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def complete_report_languages(self):
-        if self.report_languages is not None and (
-            len(self.report_languages) != 2 or set(self.report_languages) != {"zh", "en"}
-        ):
-            raise ValueError("New organization tasks require both zh and en reports")
+        if len(self.report_languages) != 2 or set(self.report_languages) != {"zh", "en"}:
+            raise ValueError("Organize produces both zh and en manuscripts")
         return self
 
 

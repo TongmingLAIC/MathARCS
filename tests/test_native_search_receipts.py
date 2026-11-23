@@ -7,11 +7,11 @@ from test_native import native_config as native_config
 from test_web import serving
 
 from matharcs.config import Config
+from matharcs.find.policy import assess_sources
 from matharcs.models import LiteratureSearch, State, Workflow
 from matharcs.providers.base import BackendResult, BackendStatus
 from matharcs.providers.codex import NativeWorkBackend
 from matharcs.runtime.orchestrator import Orchestrator
-from matharcs.verify.policy import assess_sources
 from matharcs.web.service import WebService
 
 

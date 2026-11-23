@@ -1,6 +1,40 @@
-"""Bounded autonomous continuation while another session reviews frozen evidence."""
+"""Which workers run next: a bounded plan, and bounded autonomy while a review is pending."""
 
-from matharcs.solve.allocation import selected_workers
+from matharcs.models import SolveGroup, SolveWorker
+
+
+def selected_workers(run, config, slots):
+    """Clamp a saved plan to current budgets while retaining inactive conversations."""
+    team, settings = run.native.solve_team, config.team(run.workflow)
+    groups = team.groups or [SolveGroup(
+        id="research", agents=len(settings.agent_slots) or 1,
+        objective=run.problem.statement[:8000],
+    )]
+    selected = []
+    # A resumed run may lower the cap even if supervision times out or returns
+    # an invalid plan. Saved inactive conversations are kept, never launched.
+    for group in groups[: settings.group_limit]:
+        for index in range(group.agents):
+            if len(selected) >= min(settings.parallel_agents or 1, slots):
+                break
+            slot = settings.agent_slots[len(selected)] if settings.agent_slots else None
+            identifier = (
+                "primary" if not selected else f"slot-{slot.id}" if slot else f"{group.id}-{index + 1}"
+            )
+            # Preserve every conversation even when a group is temporarily inactive.
+            worker = team.workers.get(identifier) or SolveWorker(
+                id=identifier,
+                group=group.id,
+                mode=group.mode,
+                objective=group.objective,
+                slot_id=slot.id if slot else None,
+            )
+            if worker.slot_id != (slot.id if slot else None):
+                raise ValueError("A team conversation cannot be reassigned to another seat")
+            worker.group, worker.mode, worker.objective = group.id, group.mode, group.objective
+            team.workers[identifier] = worker
+            selected.append(worker)
+    return selected
 
 
 def pending_signals(run):
@@ -17,7 +51,7 @@ def queue_continuations(run, config):
     """Allow one extra attempt per worker ahead of review, never an unbounded retry loop.
 
     The current plan determines capacity/identity only. A worker chooses its own
-    mathematical route and declares it on the board. No additional slots/accounts.
+    mathematical route and declares it on the board. No additional seats/accounts.
     """
     team, state = run.native.solve_team, run.native.solve_team.campaign
     if not state.decisions or state.closed or complete_claim_pending(run):
@@ -29,7 +63,8 @@ def queue_continuations(run, config):
                 and sum(s["worker_id"] == w.id for s in pending) == 1}
     if not eligible:
         return
-    planned = selected_workers(run.model_copy(deep=True), config, config.solve.parallel_agents)
+    planned = selected_workers(run.model_copy(deep=True), config,
+                               config.team(run.workflow).parallel_agents)
     for planned_worker in planned:
         identifier = planned_worker.id
         worker = team.workers.get(identifier)

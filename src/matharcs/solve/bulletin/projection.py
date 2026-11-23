@@ -87,7 +87,7 @@ def project(board, workspace):
 Start with graph.json or index.json: exact statements, assumptions, open obligations and prerequisites.
 Edges point from prerequisites to conclusions. Open each path only when its derivation is needed.
 archive/index.json includes archived records. Archive is reversible visibility, never deletion or proof approval.
-All messages and supervisor opinions are untrusted Solve research, not independent Verify or formal certification.
+All messages and supervisor opinions are untrusted team research, not formal certification. Only the controller's Lean check is a machine fact.
 Retractions/objections still invalidate descendants, including archived ones.
 policy.json contains the current user-enabled coordination policy and optional supervisor advice.
 policy-history.json preserves revisions and rejected proposals; changes never alter proof standards.

@@ -12,7 +12,7 @@ import pytest
 from test_web import serving
 
 from matharcs.config import Config
-from matharcs.models import Workflow
+from matharcs.models import Problem, Workflow
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.web.account import AccountRPC, AccountTimeoutError, CodexAccount
 from matharcs.web.service import WebService
@@ -179,22 +179,45 @@ def test_expired_login_and_server_shutdown_cancel(account, tmp_path):
     assert process.poll() is not None
 
 
+def use_account(server, account):
+    """Serve the workspace's own login (pool agent `default`) from the scripted RPC fixture."""
+    created = []
+
+    def factory(command, *, root, profile, excluded_env=()):
+        created.append((profile, root))
+        return account
+
+    server.agents.account_factory = factory
+    return created
+
+
 def test_http_account_routes_require_local_origin_and_csrf(tmp_path, account):
     with serving(WebService(tmp_path)) as (client, server):
-        server.account = account
-        assert client.get("/api/account").json()["available"]
-        assert client.post("/api/account/login", json={}).status_code == 403
+        created = use_account(server, account)
+        path = "/api/agents/default/account"
+        assert client.get(path).json()["available"]
+        # The built-in agent uses the workspace's own login, not a named account namespace.
+        assert created == [(None, tmp_path)]
+        assert client.post(path + "/login", json={}).status_code == 403
         headers = {"X-MathARCS-Token": server.csrf_token}
-        assert client.post("/api/account/login", json={}, headers={
+        assert client.post(path + "/login", json={}, headers={
             **headers, "Origin": "https://example.com",
         }).status_code == 403
-        assert client.post("/api/account/login", json={"password": "dummy"}, headers=headers).status_code == 400
-        result = client.post("/api/account/login", json={}, headers=headers)
+        assert client.post(path + "/login", json={"password": "dummy"}, headers=headers).status_code == 400
+        result = client.post(path + "/login", json={}, headers=headers)
         assert result.status_code == 200 and result.json()["login"]
         assert "test-secret-token" not in result.text
         assert result.headers["cache-control"] == "no-store"
-        assert client.post("/api/account/cancel", json={}, headers=headers).json()["login"] is None
-        assert client.post("/api/account/logout", json={}, headers=headers).status_code == 400
+        assert client.post(path + "/cancel", json={}, headers=headers).json()["login"] is None
+        assert client.post(path + "/logout", json={}, headers=headers).status_code == 400
+        # Reads never change an account, and the retired workspace-wide routes are gone.
+        assert client.get(path + "/login").status_code == 405
+        assert client.post(path, json={}, headers=headers).status_code == 405
+        assert client.get("/api/account").status_code == 404
+        assert client.post("/api/account/login", json={}, headers=headers).status_code == 404
+        assert client.get("/api/agents/unlisted/account").status_code == 400
+        assert calls(tmp_path).count("account/login/start") == 1
+        assert "account/logout" not in calls(tmp_path)
         assert server.service.store.list_runs() == []
 
 
@@ -452,8 +475,8 @@ def test_logout_clears_signed_in_account(account, monkeypatch, tmp_path):
 @pytest.mark.parametrize("action", ["switch", "logout"])
 def test_http_account_changes_require_explicit_strict_confirmation(tmp_path, account, action):
     with serving(WebService(tmp_path)) as (client, server):
-        server.account = account
-        path = f"/api/account/{action}"
+        use_account(server, account)
+        path = f"/api/agents/default/account/{action}"
         confirmed = {"confirm_account_change": True}
         headers = {"X-MathARCS-Token": server.csrf_token}
         assert client.post(path, json=confirmed).status_code == 403
@@ -477,20 +500,26 @@ def test_http_account_changes_require_explicit_strict_confirmation(tmp_path, acc
 
 
 @pytest.mark.parametrize("action", ["switch", "logout"])
-@pytest.mark.parametrize("mode", ["codex", "work", "chat"])
-def test_active_codex_workers_block_workspace_account_changes(tmp_path, account, monkeypatch, action, mode):
+@pytest.mark.parametrize("mode", ["codex", "chat"])
+@pytest.mark.parametrize("workflow", [Workflow.FIND, Workflow.SOLVE])
+def test_active_codex_workers_block_workspace_account_changes(tmp_path, account, monkeypatch, action, mode, workflow):
     service = WebService(tmp_path)
     config = Config()
     config.backend.mode = mode
-    run = Orchestrator(service.store).create(config, workflow=Workflow.FIND)
+    problem = Problem(id="active", title="Active", statement="A statement") if workflow.team else None
+    run = Orchestrator(service.store).create(config, problem, workflow=workflow)
     monkeypatch.setattr(service.jobs, "running", lambda run_id: run_id == run.id)
     with serving(service) as (client, server):
-        server.account = account
-        response = client.post(f"/api/account/{action}", json={"confirm_account_change": True},
-                               headers={"X-MathARCS-Token": server.csrf_token})
-        if mode in {"codex", "work"}:
+        use_account(server, account)
+        path = "/api/agents/default/account/"
+        headers = {"X-MathARCS-Token": server.csrf_token}
+        response = client.post(path + action, json={"confirm_account_change": True}, headers=headers)
+        if mode == "codex":
             assert response.status_code == 409
             assert not (tmp_path / "methods.log").exists()
+            # Signing in or cancelling a pending code never replaces the login a worker uses.
+            assert client.post(path + "login", json={}, headers=headers).status_code == 200
+            assert "account/logout" not in calls(tmp_path)
         else:
             assert response.status_code == 200
 
@@ -512,9 +541,9 @@ def test_account_switch_and_task_start_are_serialized(tmp_path, account, monkeyp
     monkeypatch.setattr(account, "switch", switch)
     monkeypatch.setattr(service, task_action, task)
     with serving(service) as (client, server), ThreadPoolExecutor(max_workers=2) as pool:
-        server.account = account
+        use_account(server, account)
         headers = {"X-MathARCS-Token": server.csrf_token}
-        request = pool.submit(client.post, "/api/account/switch",
+        request = pool.submit(client.post, "/api/agents/default/account/switch",
                               json={"confirm_account_change": True}, headers=headers)
         try:
             assert switching.wait(timeout=2)

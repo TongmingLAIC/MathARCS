@@ -1,23 +1,19 @@
 """Provider routing and model discovery use synthetic metadata, never inference."""
 
 import json
-import re
 
 import httpx
 import pytest
 from httpx import Client as HTTPClient
 from pydantic import ValidationError
+from test_chat_api import answer
 
-from matharcs.cli import Mode, apply_options
+from matharcs.cli.common import apply_budget
 from matharcs.config import BackendConfig, Config, load_config
 from matharcs.providers.catalog import ModelCatalog, normalize_codex_models
-from matharcs.web.service import (
-    Overrides,
-    ResumeRequest,
-    StartRequest,
-    WebService,
-    config_summary,
-)
+from matharcs.providers.pool import AgentPool, assign, resolve_backend
+from matharcs.web.service import ResumeRequest, StartRequest, WebService
+from matharcs.web.settings import run_settings, workspace_defaults
 from matharcs.web.worker import execute
 
 
@@ -32,6 +28,11 @@ def provider_config(**backend):
             },
         },
     })
+
+
+def selected(config, **override):
+    """The pinned configuration of one task whose agent gets a one-run model/effort override."""
+    return assign(config, "find", AgentPool(config), **override)
 
 
 def codex_models():
@@ -52,14 +53,15 @@ def test_provider_config_resolves_explicit_connection_and_roundtrips(tmp_path):
     assert Config.model_validate(config.model_dump()) == config
     (tmp_path / "config.yaml").write_text(json.dumps(config.model_dump()))
     assert load_config(tmp_path) == config
-    summary = config_summary(config)
-    assert summary["provider"] == "research"
-    assert "example.invalid" not in json.dumps(summary)
-    assert "RESEARCH_API_KEY" not in json.dumps(summary)
+    team = run_settings(assign(config, "solve", AgentPool(config)), "solve")
+    assert team["team"]["seats"][0]["provider"] == "research"
+    for summary in (team, run_settings(selected(config), "find"), workspace_defaults(config)):
+        assert "example.invalid" not in json.dumps(summary)
+        assert "RESEARCH_API_KEY" not in json.dumps(summary)
 
 
 def test_defaults_cover_researchers_and_supervisor_without_rewriting_saved_routes():
-    config = Config.model_validate({"solve": {
+    team = {
         "parallel_agents": 3,
         "supervisor_backend": {"mode": "codex"},
         "agent_slots": [
@@ -67,11 +69,19 @@ def test_defaults_cover_researchers_and_supervisor_without_rewriting_saved_route
             {"id": "api-codex", "backend": {"mode": "codex", "codex_auth": "api_key"}},
             {"id": "responses", "backend": {"mode": "chat"}},
         ],
-    }})
-    for backend in [config.backend, config.solve.supervisor_backend, *[s.backend for s in config.solve.agent_slots]]:
-        assert backend.model == "gpt-6-astra" and backend.reasoning_effort == "max"
+    }
+    config = Config.model_validate({
+        "solve": team, "formalize": team,
+        "agents": [{"id": "second-login"}, {"id": "hosted", "backend": {"mode": "chat"}}],
+    })
     saved = config.model_dump()
-    for backend in [saved["backend"], saved["solve"]["supervisor_backend"], *[s["backend"] for s in saved["solve"]["agent_slots"]]]:
+    # The default agent, both pool agents, and each team's supervisor and three seats.
+    routes = [saved["backend"], *[agent["backend"] for agent in saved["agents"]]]
+    for name in ("solve", "formalize"):
+        routes += [saved[name]["supervisor_backend"], *[s["backend"] for s in saved[name]["agent_slots"]]]
+    assert len(routes) == 11
+    for backend in routes:
+        assert backend["model"] == "gpt-6-astra" and backend["reasoning_effort"] == "max"
         backend.update(model=None, reasoning_effort=None)
     assert Config.model_validate(saved).model_dump() == saved
 
@@ -101,20 +111,28 @@ def test_unimplemented_transports_are_not_claimed_compatible(transport):
         Config.model_validate(value)
 
 
-def test_config_and_overrides_reject_conflicting_provider_and_transport():
+def test_config_and_pool_reject_conflicting_provider_and_transport():
     with pytest.raises(ValidationError, match="conflict"):
         provider_config(provider="research", mode="codex")
+    config = provider_config()
     with pytest.raises(ValueError, match="conflict"):
-        Overrides(provider="research", backend="codex").apply(provider_config())
+        resolve_backend(config, BackendConfig(provider="research", mode="codex"))
     with pytest.raises(ValueError, match="Unknown"):
-        Overrides(provider="missing").apply(provider_config())
+        resolve_backend(config, BackendConfig(provider="missing"))
+    with pytest.raises(ValidationError, match="Unknown"):
+        Config.model_validate({"agents": [{"id": "hosted", "backend": {"provider": "missing"}}]})
 
 
-def test_switch_provider_clears_incompatible_model_effort_mode_and_keeps_original():
+def test_selecting_a_provider_agent_takes_only_its_connection_and_keeps_original():
     config = provider_config(model="research-codex", reasoning_effort="max")
     config.backend.chat.reasoning_mode = "pro"
+    config = Config.model_validate({**config.model_dump(), "agents": [
+        {"id": "hosted", "backend": {"provider": "research", "model": "research-model"}},
+        {"id": "openai", "backend": {"mode": "chat"}},
+    ]})
     original = config.model_dump()
-    switched = Overrides(provider="research", model="research-model").apply(config)
+    switched = assign(config, "find", AgentPool(config), agent="hosted")
+    assert switched.backend.provider == "research" and switched.backend.mode == "chat"
     assert switched.backend.model == "research-model"
     assert switched.backend.reasoning_effort is None
     assert switched.backend.chat.reasoning_mode is None
@@ -122,51 +140,55 @@ def test_switch_provider_clears_incompatible_model_effort_mode_and_keeps_origina
     assert switched.backend.chat.api_key_env == "RESEARCH_API_KEY"
     assert switched.backend.chat.tools == []
     assert config.model_dump() == original
-    returned = Overrides(provider="chat").apply(switched)
+    # Another agent never inherits the endpoint, key or tools of the one a task was pinned to.
+    returned = assign(switched, "find", AgentPool(switched), agent="openai")
+    assert returned.backend.provider is None
     assert returned.backend.model == "gpt-6-astra"
     assert returned.backend.reasoning_effort == "max"
     assert returned.backend.chat.base_url == "https://api.openai.com/v1"
     assert returned.backend.chat.api_key_env == "OPENAI_API_KEY"
-    explicit_other = Overrides(provider="chat", model="research-model").apply(switched)
+    assert returned.backend.chat.tools
+    explicit_other = assign(switched, "find", AgentPool(switched), agent="openai", model="research-model")
+    assert explicit_other.backend.model == "research-model"
     assert explicit_other.backend.reasoning_effort is None
-    explicit_null = Overrides(provider="chat", model=None).apply(switched)
-    assert explicit_null.backend.model is None and explicit_null.backend.reasoning_effort is None
 
 
-def test_builtin_switch_keeps_explicit_chat_connection_but_clears_pro():
-    config = Config()
-    config.backend.chat.base_url = "https://configured.example.invalid/v1"
-    config.backend.chat.reasoning_mode = "pro"
-    switched = Overrides(backend="chat").apply(config)
-    assert switched.backend.chat.base_url == config.backend.chat.base_url
-    assert switched.backend.chat.reasoning_mode is None
-
-
-def test_omission_inherits_explicit_null_clears_and_model_change_resets_effort():
+def test_omission_inherits_and_one_run_model_change_resets_effort_and_mode():
     config = Config()
     config.backend.model = "original"
     config.backend.reasoning_effort = "high"
     config.backend.chat.reasoning_mode = "pro"
-    assert Overrides().apply(config).backend == config.backend
-    cleared = Overrides(model=None, reasoning_effort=None, reasoning_mode=None).apply(config)
-    assert cleared.backend.model is None
-    assert cleared.backend.reasoning_effort is None
-    assert cleared.backend.chat.reasoning_mode is None
-    changed = Overrides(model="new-model").apply(config)
+    assert selected(config).backend == config.backend
+    assert selected(config, model="original").backend == config.backend
+    changed = selected(config, model="new-model")
+    assert changed.backend.model == "new-model"
     assert changed.backend.reasoning_effort is None
     assert changed.backend.chat.reasoning_mode is None
-    explicit = Overrides(model="new-model", reasoning_effort="max").apply(config)
+    explicit = selected(config, model="new-model", reasoning_effort="max")
     assert explicit.backend.reasoning_effort == "max"
+    effort_only = selected(config, reasoning_effort="max")
+    assert effort_only.backend.model == "original" and effort_only.backend.reasoning_effort == "max"
+    assert effort_only.backend.chat.reasoning_mode == "pro"
+    assert config.backend.model == "original" and config.backend.reasoning_effort == "high"
 
 
 def test_configured_capabilities_validated_without_blocking_unlisted_models():
-    config = provider_config(provider="research", model="research-model")
-    assert Overrides(reasoning_effort="high").apply(config).backend.reasoning_effort == "high"
+    config = provider_config()
+
+    def agent(**backend):
+        return resolve_backend(config, BackendConfig(mode="chat", provider="research", **backend))
+
+    assert agent(model="research-model", reasoning_effort="high").reasoning_effort == "high"
     with pytest.raises(ValueError, match="does not support"):
-        Overrides(reasoning_effort="max").apply(config)
+        agent(model="research-model", reasoning_effort="max")
     with pytest.raises(ValueError, match="not declared"):
-        Overrides(reasoning_mode="pro").apply(config)
-    assert Overrides(model="manually-added", reasoning_effort="custom").apply(config).backend.model == "manually-added"
+        agent(model="research-model", chat={"reasoning_mode": "pro"})
+    assert agent(model="manually-added", reasoning_effort="custom").model == "manually-added"
+    # A pool agent is checked whenever a task draws it, not only when it is added.
+    drawn = Config.model_validate({**config.model_dump(), "agents": [{"id": "hosted", "backend": {
+        "provider": "research", "model": "research-model", "reasoning_effort": "max"}}]})
+    with pytest.raises(ValueError, match="does not support"):
+        assign(drawn, "find", AgentPool(drawn), agent="hosted")
 
 
 def test_normalization_exposes_only_bounded_model_metadata():
@@ -215,16 +237,16 @@ def test_selection_checks_cached_capabilities_without_io_or_config_reread():
     catalog = ModelCatalog(lambda: config, lambda: calls.append(True) or codex_models())
     catalog.get()
     catalog.config_callback = lambda: pytest.fail("Selection must use the already resolved run config")
-    selection = Overrides(model="research-codex", reasoning_effort="low").apply(config)
+    selection = selected(config, model="research-codex", reasoning_effort="low")
     with pytest.raises(ValueError, match="does not support"):
         catalog.validate_selection(selection)
-    catalog.validate_selection(Overrides(model="research-codex", reasoning_effort="max").apply(config))
-    catalog.validate_selection(Overrides(model="unlisted", reasoning_effort="new-effort").apply(config))
+    catalog.validate_selection(selected(config, model="research-codex", reasoning_effort="max"))
+    catalog.validate_selection(selected(config, model="unlisted", reasoning_effort="new-effort"))
     assert len(calls) == 1
     selection.backend.codex_command = "different-connection"
     catalog.validate_selection(selection)
     catalog.ttl_seconds = -1
-    catalog.validate_selection(Overrides(model="research-codex", reasoning_effort="low").apply(config))
+    catalog.validate_selection(selected(config, model="research-codex", reasoning_effort="low"))
 
 
 def test_empty_efforts_reject_setting_but_unknown_efforts_allow_manual_input():
@@ -232,8 +254,8 @@ def test_empty_efforts_reject_setting_but_unknown_efforts_allow_manual_input():
     catalog = ModelCatalog(lambda: config, codex_models)
     catalog.get()
     with pytest.raises(ValueError, match="does not support"):
-        catalog.validate_selection(Overrides(model="no-reasoning", reasoning_effort="max").apply(config))
-    catalog.validate_selection(Overrides(model="unknown-capabilities", reasoning_effort="max").apply(config))
+        catalog.validate_selection(selected(config, model="no-reasoning", reasoning_effort="max"))
+    catalog.validate_selection(selected(config, model="unknown-capabilities", reasoning_effort="max"))
 
 
 def test_failure_falls_back_to_configured_id_without_leaking_exception():
@@ -347,12 +369,17 @@ def test_oversize_and_invalid_pagination_are_safe(monkeypatch):
 def test_model_preflight_rejection_does_not_save_problem_or_launch(tmp_path, monkeypatch):
     web = WebService(tmp_path)
     monkeypatch.setattr(web.jobs, "launch", lambda *_: pytest.fail("Must not launch"))
+    checked = []
 
-    def reject(config):
+    def reject(config, workflow):
+        checked.append((workflow, config.solve.agent_slots[0].backend.model))
         raise ValueError("unsupported model effort")
 
     with pytest.raises(ValueError, match="unsupported"):
-        web.start(StartRequest(workflow="solve", statement="A new mathematical question"), validate_model=reject)
+        web.start(StartRequest(workflow="solve", statement="A new mathematical question",
+                               model="requested-model"), ensure_ready=reject)
+    # The check saw the task's pinned routes, including the one-run model choice.
+    assert checked == [("solve", "requested-model")]
     assert web.store.list_runs() == []
     assert web.store.list_problems() == []
 
@@ -371,14 +398,20 @@ def test_invalid_private_config_is_not_echoed_by_bootstrap_or_catalog(tmp_path):
         assert "private.invalid" not in json.dumps(result)
 
 
-def test_custom_selection_reaches_responses_and_resume_uses_saved_provider_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("workflow,calls", [("find", 1), ("solve", 3)])
+def test_custom_selection_reaches_responses_and_resume_uses_saved_provider_snapshot(
+    tmp_path, monkeypatch, workflow, calls,
+):
     """Only HTTP and process dispatch are mocked; run persistence and the agent path are real."""
     monkeypatch.setenv("RESEARCH_API_KEY", "old-synthetic-research-key")
     monkeypatch.setenv("NEW_RESEARCH_API_KEY", "new-synthetic-research-key")
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-key-that-must-not-be-used")
     value = provider_config().model_dump()
     value["model_providers"]["research"]["chat"]["tools"] = [{"type": "web_search"}]
-    value["budget"]["max_iterations"] = 4
+    value["budget"]["max_iterations"] = 6
+    # The provider is selected by seating a pool agent that uses it, never by the task form.
+    value["agents"] = [{"id": "hosted", "backend": {
+        "provider": "research", "model": "research-model", "reasoning_effort": "high"}}]
     (tmp_path / "config.yaml").write_text(json.dumps(value))
     requests = []
 
@@ -390,20 +423,16 @@ def test_custom_selection_reaches_responses_and_resume_uses_saved_provider_snaps
         payload = json.loads(request.content)
         assert payload["model"] == "research-model"
         assert payload["reasoning"] == {"effort": "high"}
-        assert payload["tools"] == [{"type": "web_search"}]
+        # A team member also gets the run's own board functions; hosted tools are the provider's.
+        assert [tool for tool in payload["tools"] if tool["type"] != "function"] == [{"type": "web_search"}]
+        assert any(tool["type"] == "function" for tool in payload["tools"]) == (workflow == "solve")
         assert payload["include"] == ["web_search_call.action.sources"]
         assert payload["background"] is True and payload["store"] is True
-        fields = dict(re.findall(r"^(run_id|task_id): (.+)$", payload["input"], re.MULTILINE))
-        checkpoint = {
-            **fields, "kind": "candidate", "conclude": True,
-            "candidate": {"claim": "For every natural n, n + 0 = n.",
-                          "proof": "Synthetic transport fixture.", "scope": "COMPLETE"},
-        }
         return httpx.Response(200, json={
             "id": f"resp_provider_fixture_{len(requests)}", "status": "completed",
             "model": payload["model"], "output": [{
                 "type": "message", "role": "assistant",
-                "content": [{"type": "output_text", "text": "```matharcs\n" + json.dumps(checkpoint) + "\n```"}],
+                "content": [{"type": "output_text", "text": answer(payload["input"])}],
             }], "usage": {"input_tokens": 20, "output_tokens": 10},
         })
 
@@ -416,15 +445,20 @@ def test_custom_selection_reaches_responses_and_resume_uses_saved_provider_snaps
         execute(web.store, run_id, {"action": action, **options})
 
     monkeypatch.setattr(web.jobs, "launch", synchronous_worker)
-    started = web.start(StartRequest(
-        workflow="solve", statement="For every natural n, n + 0 = n.",
-        options={"provider": "research", "model": "research-model", "reasoning_effort": "high"},
-    ))
+    started = web.start(
+        StartRequest(workflow="find", query="Small test problems", agent="hosted")
+        if workflow == "find" else
+        StartRequest(workflow="solve", statement="For every natural n, n + 0 = n.",
+                     team={"agents": ["hosted"]})
+    )
     run = web.store.load(started["id"])
     assert run.state == "COMPLETED", run.last_error
     assert run.config["backend"]["provider"] == "research"
-    assert len(requests) == 1
+    assert len(requests) == calls
     assert "previous_response_id" not in json.loads(requests[0].content)
+    if workflow == "solve":
+        assert [seat["agent"] for seat in run.config["solve"]["agent_slots"]] == ["hosted"]
+        assert run.config["solve"]["agent_slots"][0]["backend"] == run.config["backend"]
 
     changed = provider_config(provider="research", model="changed-default").model_dump()
     changed["model_providers"]["research"]["chat"].update({
@@ -435,14 +469,25 @@ def test_custom_selection_reaches_responses_and_resume_uses_saved_provider_snaps
     (tmp_path / "config.yaml").write_text(json.dumps(changed))
     assert web.config().backend.chat.base_url == "https://new-provider.example.invalid/api"
     assert web.config().backend.model == "changed-default"
+    assert "hosted" not in AgentPool.load(tmp_path, web.config())
     resumed = web.resume(run.id, ResumeRequest(message="Check the saved statement once more."))
     resumed_run = web.store.load(run.id)
     assert resumed["state"] == "COMPLETED", resumed_run.last_error
-    assert len(requests) == 2
-    assert json.loads(requests[1].content)["previous_response_id"] == "resp_provider_fixture_1"
+    # Find's assistant takes one more turn of its saved conversation. A team continues under
+    # the direction: the supervisor plans, the seat works, the supervisor reviews the result.
+    assert len(requests) == calls + (1 if workflow == "find" else 3)
+    continued = json.loads(requests[calls].content)
+    assert continued["previous_response_id"] == f"resp_provider_fixture_{calls}"
+    assert "Check the saved statement once more." in continued["input"]
+    if workflow == "solve":
+        worker = json.loads(requests[calls + 1].content)
+        # The seat resumes its own conversation, not the supervisor's, and is given the direction.
+        assert worker["previous_response_id"] == f"resp_provider_fixture_{calls - 1}"
+        assert "Check the saved statement once more." in worker["input"]
+        assert len(resumed_run.candidates) == 2
     assert resumed_run.config["backend"] == run.config["backend"]
     assert resumed_run.config["model_providers"] == run.config["model_providers"]
-    assert len(resumed_run.candidates) == 2
+    assert resumed_run.config["solve"] == run.config["solve"]
     for path in web.store.run_dir(run.id).rglob("*"):
         if path.is_file():
             content = path.read_bytes()
@@ -453,25 +498,10 @@ def test_custom_selection_reaches_responses_and_resume_uses_saved_provider_snaps
                 assert secret not in content
 
 
-@pytest.mark.parametrize("mode", [Mode.codex, Mode.manual])
-def test_cli_switch_away_from_custom_provider_restores_builtin_defaults(mode):
-    config = provider_config(provider="research", model="research-model", reasoning_effort="high")
-    apply_options(config, mode, None, None)
-    assert config.backend.mode == mode.value
-    assert config.backend.provider is None
-    assert config.backend.model == ("gpt-6-astra" if mode == Mode.codex else None)
-    assert config.backend.reasoning_effort == ("max" if mode == Mode.codex else None)
-    assert config.backend.chat.reasoning_mode is None
-    assert config.backend.chat.base_url == "https://api.openai.com/v1"
-    assert config.backend.chat.api_key_env == "OPENAI_API_KEY"
-    assert config.backend.chat.tools
-    assert Config.model_validate(config.model_dump()).backend == config.backend
-
-
-def test_cli_same_chat_transport_preserves_custom_provider_and_connection():
+def test_cli_budget_options_preserve_custom_provider_and_connection():
     config = provider_config(provider="research", model="research-model", reasoning_effort="high")
     original = config.backend.model_dump()
-    apply_options(config, Mode.chat, "2h", 4)
+    apply_budget(config, "2h", 4)
     assert config.backend.model_dump() == original
     assert config.budget.max_wall_time_minutes == 120
     assert config.budget.max_iterations == 4

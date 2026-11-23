@@ -6,179 +6,215 @@ import threading
 import time
 from dataclasses import replace
 
+import agents
 import pytest
 
-from matharcs.config import Config
-from matharcs.models import Problem, State, Workflow
+from matharcs.config import Config, TeamConfig
+from matharcs.models import Level, Problem, State, Workflow
 from matharcs.providers.base import BackendResult, BackendStatus
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.solve.attempts import bounded_backend
 from matharcs.solve.board import Message, SolveBoard
 from matharcs.storage.core import atomic_write, json_text
-from matharcs.web.service import Overrides, ResumeRequest, StartRequest, WebService
+from matharcs.web.service import ResumeRequest, StartRequest, WebService
 
 
 def problem():
     return Problem(id="addition", title="Addition", statement="For every natural n, n + 0 = n.")
 
 
-class TeamBackend:
-    def __init__(self, *, complete=True, plans=None, synchronize=False):
-        self.complete, self.plans = complete, plans
-        self.calls, self.active, self.peak = [], 0, 0
-        self.lock = threading.Lock()
+def supervising(prompt):
+    return bool(re.search(r"(?m)^Task: (SOLVE|FORMALIZE) global supervision", prompt))
+
+
+class TeamBackend(agents.TeamBackend):
+    """The shared scripted team (tests/agents.py), observed more closely.
+
+    ``plans`` scripts the supervisor's groups turn by turn (the last one repeats),
+    ``synchronize`` holds the first two researchers inside their calls together, and
+    ``peak`` is the largest number of researchers that were ever working at once.
+    Every researcher also posts a small checked lemma with a source file to the board.
+    """
+
+    def __init__(self, *, complete=True, plans=None, synchronize=False, seats=2, **options):
+        super().__init__(complete=complete, agents=seats, research=self.work, supervision=self.plan,
+                         **options)
+        self.plans, self.planning = plans, 0
+        self.active, self.peak = 0, 0
         self.barrier = threading.Barrier(2) if synchronize else None
-        self.planning = 0
+
+    def plan(self, backend, payload, context, kwargs):
+        if self.plans:
+            payload["groups"] = self.plans[min(self.planning, len(self.plans) - 1)]
+        self.planning += 1
+
+    def work(self, backend, author, workspace, kwargs, turn):
+        if self.barrier and turn <= 2:
+            self.barrier.wait(timeout=5)
+        atomic_write(workspace / "lemma.md", "By the defining equation of addition, n + 0 = n.")
+        atomic_write(workspace / "outbox" / f"lemma-{turn}.json", json_text({
+            "id": f"lemma-{turn}", "kind": "result", "title": "Addition lemma",
+            "body": "Check the defining equation.", "artifacts": ["lemma.md"],
+            "check_status": "author_checked",
+        }))
 
     def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
-        ids = dict(re.findall(r"(?m)^(run_id|task_id): (.+)$", prompt))
-        supervisor = "Task: SOLVE resource supervision" in prompt
-        session = kwargs.get("session_id") or f"session-{workspace.name}"
-        kwargs["on_session"](session)
+        if supervising(prompt):
+            return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
         with self.lock:
-            self.calls.append({"supervisor": supervisor, "session": kwargs.get("session_id"),
-                               "workspace": workspace, "prompt": prompt})
-        if supervisor:
-            groups = self.plans[self.planning] if self.plans else [
-                {"id": "algebra", "agents": 2, "mode": "peer", "objective": "Prove the identity."},
-            ]
-            self.planning += 1
-            payload = {**ids, "rationale": "Two explicit independent obligations.", "groups": groups}
-            text = "```solve-plan\n" + json.dumps(payload) + "\n```\n"
-        else:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
+        finally:
             with self.lock:
-                self.active += 1
-                self.peak = max(self.peak, self.active)
-            try:
-                if self.barrier:
-                    self.barrier.wait(timeout=5)
-                atomic_write(workspace / "lemma.md", "By the defining equation of addition, n + 0 = n.")
-                atomic_write(workspace / "outbox" / f"{ids['task_id']}.json", json_text({
-                    "id": ids["task_id"] + "-lemma", "kind": "result", "title": "Addition lemma",
-                    "body": "Check the defining equation.", "artifacts": ["lemma.md"],
-                    "check_status": "author_checked",
-                }))
-                payload = {**ids, "kind": "candidate", "conclude": True, "summary": "Identity derived.",
-                           "candidate": {"claim": problem().statement, "proof": "By definition of addition.",
-                                         "scope": "COMPLETE" if self.complete else "PARTIAL",
-                                         "remaining_obligations": [] if self.complete else ["One open obligation."]}}
-                text = "```matharcs\n" + json.dumps(payload) + "\n```\n"
-            finally:
-                with self.lock:
-                    self.active -= 1
-        return BackendResult(BackendStatus.COMPLETED, text=text, session_id=session, invoked=True,
-                             usage={"input_tokens": 10, "output_tokens": 2})
+                self.active -= 1
 
 
-def setup(store, backend, *, calls=3, parallel=2):
+def setup(store, backend, *, calls=8, parallel=2, mode="codex"):
     config = Config()
-    config.solve.coordination = "allocation"  # Historical checkpoint protocol remains supported.
+    config.backend.mode = mode
     config.solve.parallel_agents = parallel
     config.budget.max_iterations = calls
-    config.budget.finalize_minutes = 0
     engine = Orchestrator(store, backend)
     return engine, engine.create(config, problem(), workflow=Workflow.SOLVE)
+
+
+def by(backend, author):
+    return [call for call in backend.calls if call["author"] == author]
+
+
+def research(run):
+    return [entry for entry in run.native.history if entry["role"] == "research"]
 
 
 def test_parallel_cap_candidates_and_separate_supervisor_accounting(store):
     backend = TeamBackend(synchronize=True)
     engine, created = setup(store, backend)
+    assert [slot["id"] for slot in created.config["solve"]["agent_slots"]] == ["default", "default-2"]
     run = engine.drive(created.id)
     assert run.state == State.COMPLETED, run.last_error
-    assert backend.peak == 2 and len(backend.calls) == 3
-    assert len(run.candidates) == 2 and all(not c.reviews for c in run.candidates)
-    assert run.iteration == run.usage.measured_calls == 3
-    assert run.usage.input_tokens == 30
-    assert run.native.solve_team.supervisor_usage.input_tokens == 10
-    assert run.native.solve_team.supervisor_usage.measured_calls == 1
-    assert not run.native.solve_team.active_attempts and not run.native.solve_team.pending_receipts
-    assert run.native.solver_session_id == "session-workspace"
-    messages = SolveBoard(store, run.id).messages()
+    supervision = by(backend, "supervisor")
+    # Both seats worked at once, exactly once each; the plan and the review(s) are supervision.
+    assert backend.peak == 2 and backend.research_turns == 2 and len(supervision) in {2, 3}
+    assert len(run.candidates) == 2 and {c.level for c in run.candidates} == {Level.TEAM_ACCEPTED}
+    assert run.iteration == run.usage.measured_calls == len(backend.calls)
+    assert run.usage.input_tokens == 10 * len(backend.calls)
+    team = run.native.solve_team
+    assert team.supervisor_usage.input_tokens == 10 * len(supervision)
+    assert team.supervisor_usage.measured_calls == len(supervision)
+    assert not team.active_attempts
+    assert {worker.id: (worker.slot_id, worker.session_id, worker.turns) for worker in team.workers.values()} == {
+        "primary": ("default", "session-primary", 1),
+        "slot-default-2": ("default-2", "session-slot-default-2", 1),
+    }
+    assert team.supervisor_session_id == "session-supervisor" and run.native.solver_session_id is None
+    assert {call["workspace"].relative_to(store.run_dir(run.id)).as_posix() for call in backend.calls} == {
+        "workspace", "solve-workspaces/slot-default-2", "solve-workspaces/supervisor"}
+    messages = [m for m in SolveBoard(store, run.id).messages() if m["author"] != "supervisor"]
     assert len(messages) == 4
     assert all(m["standing"] == "unverified" for m in messages)
     assert any(m["check_status"] == "author_checked" for m in messages)
-    detail = WebService(store.root).detail(run.id)["solve_team"]
+    detail = WebService(store.root).detail(run.id)["team"]
     assert all("session_id" not in worker for worker in detail["workers"])
-    assert detail["parallel_agents"] == 2
+    assert detail["seats"] == 2
 
 
-def test_resize_preserves_primary_and_inactive_conversations(store):
+def test_regrouping_keeps_every_seat_and_its_conversation(store):
     backend = TeamBackend(complete=False, plans=[
         [{"id": "algebra", "agents": 2, "objective": "First route"}],
         [{"id": "algebra", "agents": 1, "objective": "Continue first route"},
          {"id": "alternative", "agents": 1, "mode": "critique", "objective": "Challenge the assumption"}],
     ])
-    engine, created = setup(store, backend, calls=6)
+    engine, created = setup(store, backend, calls=10)
     run = engine.drive(created.id)
-    assert run.state == State.PAUSED and run.stop_reason == "Iteration budget reached", run.last_error
-    assert run.native.solve_team.rounds == 2
-    assert set(run.native.solve_team.workers) == {"primary", "algebra-2", "alternative-1"}
-    primaries = [c for c in backend.calls if not c["supervisor"] and c["workspace"].name == "workspace"]
-    assert [c["session"] for c in primaries] == [None, "session-workspace"]
-    assert "Identity derived" in backend.calls[3]["prompt"]
-    assert len(run.candidates) == 4 and run.usage.measured_calls == 6
+    # Partial results never end the work early; the call budget does, with a closing review.
+    assert run.state == State.COMPLETED, run.last_error
+    assert "not accepted as solved" in run.stop_reason and "Purpose: closing" in backend.calls[-1]["prompt"]
+    team = run.native.solve_team
+    assert {worker.id: worker.slot_id for worker in team.workers.values()} == {
+        "primary": "default", "slot-default-2": "default-2"}
+    assert [group.id for group in team.groups] == ["algebra", "alternative"] and team.rounds >= 2
+    for author in team.workers:
+        sessions = [call["session"] for call in by(backend, author)]
+        assert len(sessions) >= 2 and sessions == [None] + [f"session-{author}"] * (len(sessions) - 1)
+    turns = research(run)
+    assert {entry["group"] for entry in turns if entry["worker_id"] == "primary"} == {"algebra"}
+    assert [entry["group"] for entry in turns if entry["worker_id"] == "slot-default-2"][0] == "algebra"
+    # The second seat moved to the new group with its own conversation, not a fresh one.
+    moved = next(call for call in by(backend, "slot-default-2")
+                 if "group: alternative; mode: critique" in call["prompt"])
+    assert moved["session"] == "session-slot-default-2" and "Challenge the assumption" in moved["prompt"]
+    assert "Attempt 1 returned" in by(backend, "supervisor")[1]["prompt"]
+    assert len(run.candidates) == backend.research_turns == len(turns)
+    assert run.usage.measured_calls == len(backend.calls) <= 10
 
 
-def test_bad_supervisor_allocation_cannot_exceed_cap(store):
-    backend = TeamBackend(plans=[[{"id": "oversized", "agents": 10, "objective": "Too many"}]])
+def test_supervisor_plan_cannot_exceed_the_seat_cap(store):
+    backend = TeamBackend(plans=[
+        [{"id": "oversized", "agents": 10, "objective": "Too many"}],
+        [{"id": "bounded", "agents": 2, "objective": "Within the cap"}],
+    ])
     engine, created = setup(store, backend)
     run = engine.drive(created.id)
-    assert run.state == State.COMPLETED, run.last_error
-    assert len(backend.calls) == 2
-    assert "exceeds" in run.native.solve_team.decision
-    assert backend.peak == 1
+    assert run.state == State.PAUSED
+    assert "exceeds the configured seat/group limits" in run.last_error
+    # The refused plan started nobody.
+    assert len(backend.calls) == 1 and backend.peak == 0 and not run.native.solve_team.workers
+    resumed = engine.resume(created.id)
+    assert resumed.state == State.COMPLETED, resumed.last_error
+    assert "exceeds the configured seat/group limits" in backend.calls[1]["prompt"]
+    assert backend.peak <= 2 and set(resumed.native.solve_team.workers) == {"primary", "slot-default-2"}
 
 
-def test_durable_batch_replays_without_repeating_or_double_charging(store, monkeypatch):
+def test_durable_peer_receipt_replays_without_repeating_or_double_charging(store, monkeypatch):
     backend = TeamBackend(synchronize=True)
     engine, created = setup(store, backend)
     original_save = store.save
+    crashed = []
 
     def crash_after_commit(run, event, **details):
         original_save(run, event, **details)
-        if event == "solve_round_received":
-            raise RuntimeError("simulated crash after durable receipts")
+        if event == "solve_signal_recorded" and details.get("role") == "research" and not crashed:
+            crashed.append(True)
+            raise RuntimeError("simulated crash after the first durable signal")
 
     monkeypatch.setattr(store, "save", crash_after_commit)
     paused = engine.drive(created.id)
     assert paused.state == State.FAILED
-    assert len(paused.native.solve_team.pending_receipts) == 2
-    assert paused.usage.measured_calls == 1
+    # One researcher's result was committed; its peer's receipt is on disk, not yet consumed.
+    assert len(paused.candidates) == 1 and len(paused.native.solve_team.active_attempts) == 1
+    assert paused.usage.measured_calls == 2 and backend.research_turns == 2
     monkeypatch.setattr(store, "save", original_save)
     resumed = engine.resume(created.id)
     assert resumed.state == State.COMPLETED, resumed.last_error
-    assert len(backend.calls) == 3 and resumed.usage.measured_calls == 3
-    assert len(resumed.candidates) == 2
+    assert backend.research_turns == 2 and resumed.usage.measured_calls == len(backend.calls)
+    assert len(resumed.candidates) == 2 and not resumed.native.solve_team.active_attempts
+    assert {worker.turns for worker in resumed.native.solve_team.workers.values()} == {1}
 
 
 def test_hosted_pending_response_recovers_without_resubmitting_or_losing_peer_receipts(store):
     class PendingBackend(TeamBackend):
         ready = False
 
+        def pending(self):
+            return replace(self.final_result, status=BackendStatus.INTERRUPTED, pending=True,
+                           text="Partial streamed derivation", usage={}, error="Pending remote response")
+
         def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
             result = super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
             if workspace.name != "workspace":
                 return result
             self.final_result = result
-            return replace(result, status=BackendStatus.INTERRUPTED, pending=True,
-                           text="Partial streamed derivation", usage=None, error="Pending remote response")
+            return self.pending()
 
         def recover_native(self, directory, timeout, **kwargs):
-            kwargs["on_session"](self.final_result.session_id)
-            if not self.ready:
-                return replace(self.final_result, status=BackendStatus.INTERRUPTED, pending=True,
-                               text="Partial streamed derivation", usage=None, error="Pending remote response")
-            return self.final_result
+            kwargs["on_session"]("session-primary")
+            return self.final_result if self.ready else self.pending()
 
     backend = PendingBackend(synchronize=True)
-    config = Config()
-    config.backend.mode = "chat"
-    config.budget.max_external_cost_usd = None
-    config.budget.max_iterations = 3
-    config.solve.parallel_agents = 2
-    config.solve.coordination = "allocation"
-    engine = Orchestrator(store, backend)
-    run = engine.drive(engine.create(config, problem(), workflow=Workflow.SOLVE).id)
+    engine, created = setup(store, backend, mode="chat")
+    run = engine.drive(created.id)
     assert run.state == State.PAUSED and run.iteration == 2
     assert len(run.candidates) == 1 and len(run.native.solve_team.active_attempts) == 1
     assert run.native.active_attempt is None
@@ -190,44 +226,39 @@ def test_hosted_pending_response_recovers_without_resubmitting_or_losing_peer_re
     backend.ready = True
     done = engine.resume(run.id)
     assert done.state == State.COMPLETED, done.last_error
-    assert len(backend.calls) == 3 and done.iteration == done.usage.measured_calls == 3
-    assert done.usage.input_tokens == 30 and len(done.candidates) == 2
+    # Nothing was submitted again: the plan, two research turns, and one review of both claims.
+    assert backend.research_turns == 2 and len(backend.calls) == 4
+    assert done.iteration == done.usage.measured_calls == 4
+    assert done.usage.input_tokens == 40 and len(done.candidates) == 2
     assert done.native.solve_team.workers["primary"].turns == 1
+    assert done.native.solve_team.workers["primary"].response_id == "session-primary"
     assert not done.native.solve_team.active_attempts
-    # The later final answer is a new immutable publication, not a rewrite of a partial post.
-    assert len(SolveBoard(store, run.id).messages()) == len(messages) + 1
+    # The later final answer is a new immutable publication; earlier posts are untouched.
+    after = SolveBoard(store, run.id).messages()
+    assert len(after) > len(messages)
+    assert [m["content_sha256"] for m in after[:len(messages)]] == [m["content_sha256"] for m in messages]
 
 
-def test_primary_uses_latest_single_agent_session_when_reentering_team_mode(store):
+def test_new_hosted_conversation_imports_only_that_workers_saved_answers(store):
     from matharcs.runtime.native import NativeRunner
 
-    engine, run = setup(store, TeamBackend())
-    coordinator = NativeRunner(engine).team
-    config = Config.model_validate(run.config)
-    first = coordinator.selected_workers(run, config, 2)[0]
-    first.session_id = "old-team-session"
-    run.native.solver_session_id = "latest-single-session"
-    run.native.solver_response_id = "latest-single-response"
-    resumed = coordinator.selected_workers(run, config, 2)[0]
-    assert resumed.session_id == "latest-single-session"
-    assert resumed.response_id == "latest-single-response"
-
-
-def test_new_hosted_worker_retains_pre_team_research_context(store):
-    from matharcs.runtime.native import NativeRunner
-
-    engine, run = setup(store, TeamBackend())
-    run.mode = "chat"
-    run.native.solver_response_id = "existing-primary-chain"
-    run.native.history.append({"task_id": "earlier", "role": "research", "answer": "tasks/earlier/answer.md"})
-    atomic_write(store.run_dir(run.id) / "tasks/earlier/answer.md", "AN_EARLIER_ESTABLISHED_LEMMA")
+    engine, run = setup(store, TeamBackend(), mode="chat")
     team = NativeRunner(engine).team
     config = Config.model_validate(run.config)
-    worker = team.selected_workers(run, config, 2)[0]
+    worker, peer = team.selected_workers(run, config, 2)
+    for author, text in ((worker, "AN_EARLIER_ESTABLISHED_LEMMA"), (peer, "A_PEER_ONLY_DERIVATION")):
+        answer = f"tasks/earlier-{author.id}/answer.md"
+        run.native.history.append({"task_id": f"earlier-{author.id}", "role": "research",
+                                   "worker_id": author.id, "answer": answer})
+        atomic_write(store.run_dir(run.id) / answer, text)
     worker.response_id = None  # A newly started conversation cannot read the old chain.
     attempt = team.prepare_attempt(run, worker)
-    prompt = team.researcher_prompt(run, worker, attempt, config, SolveBoard(store, run.id))
-    assert "AN_EARLIER_ESTABLISHED_LEMMA" in prompt
+    board = SolveBoard(store, run.id)
+    prompt = team.researcher_prompt(run, worker, attempt, config, board)
+    assert "AN_EARLIER_ESTABLISHED_LEMMA" in prompt and "A_PEER_ONLY_DERIVATION" not in prompt
+    # An existing response chain already holds that work; it is not pasted again.
+    worker.response_id = "resp_existing_chain"
+    assert "AN_EARLIER_ESTABLISHED_LEMMA" not in team.researcher_prompt(run, worker, attempt, config, board)
 
 
 def test_parallel_activity_and_progress_are_visible_before_any_receipt_returns(store):
@@ -248,7 +279,9 @@ def test_parallel_activity_and_progress_are_visible_before_any_receipt_returns(s
     detail = web.detail(run.id)
     assert detail["progress"]["text"] == "Visible work by primary"
     assert detail["activity"]["current"]["kind"] in {"search", "command"}
-    assert {w["activity"]["current"]["kind"] for w in detail["solve_team"]["workers"]} == {"search", "command"}
+    assert {w["activity"]["current"]["kind"] for w in detail["team"]["workers"]} == {"search", "command"}
+    assert {w["id"]: w["progress"]["text"] for w in detail["team"]["workers"]} == {
+        "primary": "Visible work by primary", "slot-default-2": "Visible work by slot-default-2"}
     archive = web.activity_archive(run.id).decode()
     assert '"search"' in archive and '"command"' in archive
     assert "PRIVATE_TOOL_INPUT" not in archive
@@ -260,10 +293,8 @@ def test_every_new_researcher_receives_the_selected_problem_dossier(store, mode)
 
     config = Config()
     config.backend.mode = mode
-    config.budget.max_external_cost_usd = None
-    config.budget.max_iterations = 3
+    config.budget.max_iterations = 8
     config.solve.parallel_agents = 2
-    config.solve.coordination = "allocation"
     backend = TeamBackend()
     engine = Orchestrator(store, backend)
     found = engine.create(config, workflow=Workflow.FIND)
@@ -274,9 +305,9 @@ def test_every_new_researcher_receives_the_selected_problem_dossier(store, mode)
     created = engine.solve_discovered(config, found.id, problem().id)
     done = engine.drive(created.id)
     assert done.state == State.COMPLETED, done.last_error
-    for call in backend.calls:
-        if call["supervisor"]:
-            continue
+    researchers = [call for call in backend.calls if call["author"] != "supervisor"]
+    assert {call["author"] for call in researchers} == {"primary", "slot-default-2"}
+    for call in researchers:
         assert "user explicitly chose" in call["prompt"]
         if mode == "chat":
             assert "PRIOR_DISCOVERY_OBLIGATION" in call["prompt"]
@@ -284,28 +315,37 @@ def test_every_new_researcher_receives_the_selected_problem_dossier(store, mode)
             assert (call["workspace"] / "discovery-context/workspace/notes.md").read_text() == "PRIOR_DISCOVERY_OBLIGATION"
 
 
-def test_single_agent_does_not_add_supervisor_or_independent_verify(store):
-    backend = TeamBackend()
+def test_single_seat_is_still_a_supervised_team(store):
+    backend = TeamBackend(seats=1)
     engine, created = setup(store, backend, parallel=1)
-    # The existing single-agent workspace does not need an outbox to use native tools.
+    # A workspace that already has an outbox is reused as it is.
     (store.run_dir(created.id) / "workspace/outbox").mkdir(parents=True)
     run = engine.drive(created.id)
     assert run.state == State.COMPLETED, run.last_error
-    assert len(backend.calls) == 1 and not backend.calls[0]["supervisor"]
-    assert run.native.solve_team.supervisor_usage.measured_calls == 0
+    # One research turn, planned before and reviewed after by the supervisor on the same seat.
+    assert [call["author"] for call in backend.calls] == ["supervisor", "primary", "supervisor"]
+    assert backend.peak == 1 and set(run.native.solve_team.workers) == {"primary"}
+    assert run.native.solve_team.supervisor_usage.measured_calls == 2
+    assert run.candidates[0].level == Level.TEAM_ACCEPTED
+    assert {entry["slot_id"] for entry in run.native.history} == {"default"}
 
 
-def test_native_nested_delegation_is_disabled_only_for_bounded_solve(store, monkeypatch):
+def test_native_nested_delegation_is_disabled_only_for_team_seats(store, monkeypatch):
     captured = []
-    monkeypatch.setattr("matharcs.solve.attempts.research_backend", lambda config, root: captured.append(config))
+    monkeypatch.setattr("matharcs.runtime.orchestrator.research_backend",
+                        lambda config, root: captured.append(config))
     config = Config()
     config.backend.native_multi_agent = True
     config.backend.native_memories = True
-    bounded_backend(config, Orchestrator(store))
+    engine = Orchestrator(store)
+    bounded_backend(config, engine)
     assert captured[0].native_multi_agent is False
     assert captured[0].native_memories is True
     assert captured[0].native_web_search == config.backend.native_web_search
     assert config.backend.native_multi_agent is True
+    # A single assistant keeps whatever its agent is configured to do.
+    engine.backend(config)
+    assert captured[1].native_multi_agent is True
 
 
 def test_board_freezes_sources_and_propagates_retraction(store):
@@ -368,31 +408,42 @@ def test_material_download_is_run_scoped_and_checks_the_frozen_hash(store):
 @pytest.mark.parametrize("value", [0, -1, 33, True, 2.5, "2"])
 def test_parallelism_is_a_bounded_integer(value):
     with pytest.raises(ValueError):
-        Overrides(solve_parallel_agents=value)
+        TeamConfig(parallel_agents=value)
 
 
-def test_web_solve_parallelism_is_per_task_and_resume_preserves_omitted_value(store, monkeypatch):
+@pytest.mark.parametrize("seats", [0, 33])
+def test_a_browser_team_has_a_bounded_number_of_seats(seats):
+    with pytest.raises(ValueError):
+        StartRequest(workflow="solve", statement=problem().statement, team={"agents": ["default"] * seats})
+
+
+def test_web_team_is_chosen_per_task_and_resume_never_changes_it(store, monkeypatch):
     web = WebService(store.root)
     monkeypatch.setattr(web, "config", Config)
     launches = []
     monkeypatch.setattr(web.jobs, "launch", lambda *args, **kwargs: launches.append((args, kwargs)))
     summary = web.start(StartRequest(workflow="solve", statement=problem().statement,
-                                    options=Overrides(solve_parallel_agents=4)))
+                                     team={"agents": ["default"] * 4}))
     run = store.load(summary["id"])
-    assert summary["settings"]["solve_parallel_agents"] == 4
+    assert [seat["id"] for seat in summary["settings"]["team"]["seats"]] == [
+        "default", "default-2", "default-3", "default-4"]
+    assert run.config["solve"]["parallel_agents"] == 4
     web.resume(run.id, ResumeRequest())
     assert launches[-1][1]["config"]["solve"]["parallel_agents"] == 4
-    web.resume(run.id, ResumeRequest(solve_parallel_agents=2))
-    assert launches[-1][1]["config"]["solve"]["parallel_agents"] == 2
+    assert launches[-1][1]["config"]["solve"]["agent_slots"] == run.config["solve"]["agent_slots"]
+    # A resume changes limits and direction only; there is no way to ask for other seats.
+    with pytest.raises(ValueError):
+        ResumeRequest(team={"agents": ["default"] * 2})
     assert store.load(run.id).config["solve"]["parallel_agents"] == 4
-    with pytest.raises(ValueError, match="only to Solve"):
-        web.start(StartRequest(workflow="find", options=Overrides(solve_parallel_agents=2)))
+    assert Config().solve.parallel_agents is None  # The workspace default is untouched.
+    with pytest.raises(ValueError, match="single assistant"):
+        StartRequest(workflow="find", team={"agents": ["default"] * 2})
 
 
 def test_user_stop_joins_all_researchers_and_records_their_usage(store):
     class StoppingBackend(TeamBackend):
         def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
-            if "resource supervision" in prompt:
+            if supervising(prompt):
                 return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
             with self.lock:
                 self.active += 1
@@ -410,9 +461,12 @@ def test_user_stop_joins_all_researchers_and_records_their_usage(store):
     engine, created = setup(store, backend)
     run = engine.drive(created.id)
     assert run.state == State.CANCELLED, run.last_error
+    assert run.stop_reason == "Stopped by user" and run.last_error is None
     assert backend.active == 0
     assert run.usage.measured_calls == 3
     assert not run.native.solve_team.active_attempts
+    # No review is launched after a stop.
+    assert len(by(backend, "supervisor")) == 1
 
 
 def test_rate_limit_cancels_remaining_workers_and_keeps_the_rate_limit_reason(store):
@@ -420,7 +474,7 @@ def test_rate_limit_cancels_remaining_workers_and_keeps_the_rate_limit_reason(st
 
     class LimitedBackend(TeamBackend):
         def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
-            if "resource supervision" in prompt:
+            if supervising(prompt):
                 return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
             barrier.wait(timeout=5)
             if workspace.name == "workspace":
@@ -433,13 +487,14 @@ def test_rate_limit_cancels_remaining_workers_and_keeps_the_rate_limit_reason(st
 
     engine, created = setup(store, LimitedBackend())
     run = engine.drive(created.id)
-    assert run.state == State.RATE_LIMITED and run.last_error == "429 fixture"
+    # The reason names the agent whose provider refused, not only what it said.
+    assert run.state == State.RATE_LIMITED and run.last_error == "Agent default: 429 fixture"
     assert run.usage.unknown_calls == 2 and run.iteration == 3
     assert not run.native.solve_team.active_attempts
 
 
 @pytest.mark.parametrize("mode", ["codex", "chat"])
-def test_parallel_time_limit_uses_existing_single_closing_turn(store, mode, monkeypatch):
+def test_parallel_time_limit_drains_both_researchers_into_one_closing_review(store, mode, monkeypatch):
     from test_solve_continuation import clock
 
     advance = clock(monkeypatch)
@@ -449,41 +504,40 @@ def test_parallel_time_limit_uses_existing_single_closing_turn(store, mode, monk
 
     class BudgetExpiringBackend(TeamBackend):
         def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
-            if "Solve researcher:" in prompt:
+            if not supervising(prompt):
                 research_started.wait(timeout=5)
+                assert not kwargs["cancelled"](), "The deadline must not cancel a turn in flight"
             return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
 
     backend = BudgetExpiringBackend(complete=False)
-    engine, created = setup(store, backend, calls=10)
-    config = Config.model_validate(created.config)
-    config.backend.mode = created.mode = mode
-    config.budget.max_external_cost_usd = None
+    config = Config()
+    config.backend.mode = mode
+    config.solve.parallel_agents = 2
+    config.budget.max_iterations = 10
     config.budget.max_wall_time_minutes = 0.01
-    config.budget.finalize_minutes = 1
-    created.config = config.model_dump(mode="json")
-    store.save(created, "short_time_fixture")
-    run = engine.drive(created.id)
+    engine = Orchestrator(store, backend)
+    run = engine.drive(engine.create(config, problem(), workflow=Workflow.SOLVE).id)
     assert run.state == State.COMPLETED, run.last_error
-    assert run.native.finalization.status == "completed"
-    assert run.native.finalization.started_elapsed_seconds == pytest.approx(0.7)
-    assert run.candidates[-1].scope == "PARTIAL"
-    assert len(backend.calls) == 4
-    assert sum("Solve researcher:" in call["prompt"] for call in backend.calls) == 2
-    assert "SOLVE finalization" in backend.calls[-1]["prompt"]
-    assert backend.calls[-1]["session"] == "session-workspace"
-    assert "multiple researchers' results" in backend.calls[-1]["prompt"]
-    assert ("Identity derived" if mode == "chat" else "bulletin/index.json") in backend.calls[-1]["prompt"]
+    assert run.elapsed_seconds == pytest.approx(0.7)
+    assert run.candidates[-1].scope == "PARTIAL" and len(run.candidates) == 2
+    # No researcher was started again after the deadline, and one review closed the task.
+    assert [call["author"] for call in backend.calls].count("supervisor") == 2 and len(backend.calls) == 4
+    closing = backend.calls[-1]
+    assert closing["author"] == "supervisor" and "Purpose: closing" in closing["prompt"]
+    assert closing["session"] == "session-supervisor"
+    assert run.native.solve_team.campaign.closed and not run.native.solve_team.campaign.accepted_candidate_id
+    assert ("Attempt 1 returned" if mode == "chat" else "bulletin/index.json") in closing["prompt"]
+    assert "Attempt 2 returned" in closing["prompt"]
 
 
-@pytest.mark.parametrize("workflow", [Workflow.FIND, Workflow.VERIFY])
-def test_parallel_configuration_does_not_change_other_stages(store, workflow):
+def test_parallel_configuration_does_not_change_other_stages(store):
     from test_solve_continuation import ScriptedBackend
 
     backend = ScriptedBackend({"kind": "stop", "summary": "Stage concluded."})
     config = Config()
     config.solve.parallel_agents = 4
-    kwargs = {"problem": problem(), "proof": "Submitted proof"} if workflow == Workflow.VERIFY else {}
     engine = Orchestrator(store, backend)
-    run = engine.drive(engine.create(config, workflow=workflow, **kwargs).id)
-    assert run.state == State.COMPLETED and len(backend.calls) == 1
-    assert run.native.solve_team.rounds == 0
+    run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
+    assert run.state == State.COMPLETED and len(backend.calls) == 1 and not backend.supervision
+    assert run.native.solve_team.rounds == 0 and not run.native.solve_team.workers
+    assert run.config["solve"]["agent_slots"] == []  # An assistant pins no team.

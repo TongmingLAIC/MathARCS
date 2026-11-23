@@ -1,14 +1,14 @@
-import json
 import socket
 
 import httpx
 import pytest
 
-from matharcs.config import ToolConfig
-from matharcs.models import OpenStatus, Phase, Problem, ToolCall, now
+from matharcs.config import Config, ToolConfig
+from matharcs.find.literature import collect_sources
+from matharcs.models import Citation, OpenStatus, Problem, Workflow, now
+from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.storage.core import safe_path
 from matharcs.tooling.execution import python_exec
-from matharcs.tooling.registry import ToolRegistry
 from matharcs.tooling.sources import (
     WebTools,
     conservative_status,
@@ -16,7 +16,6 @@ from matharcs.tooling.sources import (
     parse_page,
     public_url,
 )
-from matharcs.verify.formal import lean_check
 
 
 def test_python_runs_real_sympy_in_isolation(tmp_path):
@@ -92,23 +91,6 @@ def test_file_tool_paths_and_symlinks_cannot_escape(tmp_path):
     for relative in ("../private.txt", "/etc/passwd", "escape/private.txt"):
         with pytest.raises(ValueError):
             safe_path(root, relative)
-
-
-def test_tool_arguments_and_review_context_boundary(waiting, store):
-    _, run = waiting
-    registry = ToolRegistry(store.run_dir(run.id), ToolConfig())
-    result = registry.execute(
-        ToolCall(name="python_exec", arguments_json='{"code":"print(1)","shell":true}'), run, 0
-    )
-    assert result["result"]["status"] == "ERROR"
-    run.phase = Phase.VERIFY
-    for name, arguments in (
-        ("search_memory", {"query": "secret"}),
-        ("read_artifact", {"path": "notes.txt"}),
-    ):
-        result = registry.execute(ToolCall(name=name, arguments_json=json.dumps(arguments)), run, 1)
-        assert result["result"]["status"] == "ERROR"
-        assert "Independent review" in result["result"]["error"]
 
 
 def test_erdos_parser_extracts_statement_without_promoting_status():
@@ -190,31 +172,70 @@ def test_private_dns_result_is_blocked(monkeypatch):
         public_url("https://example.org/")
 
 
-def test_network_failure_is_a_recorded_tool_error(waiting, store, monkeypatch):
-    _, run = waiting
+def resolves_to(monkeypatch, *addresses):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [
+        (10 if ":" in address else 2, 1, 6, "", (address, 443)) for address in addresses])
+
+
+PROXIES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
+
+def test_a_proxys_placeholder_dns_answer_is_accepted_only_when_the_request_uses_that_proxy(monkeypatch):
+    """A fake-IP DNS answers every public name from 198.18.0.0/15; the proxy resolves the real one."""
+    for name in PROXIES:
+        monkeypatch.delenv(name, raising=False)
+    resolves_to(monkeypatch, "198.18.0.93")
+    # Without a proxy the request would really go to that address.
+    with pytest.raises(ValueError, match="placeholder address of a local proxy"):
+        public_url("https://arxiv.org/abs/1234.5678")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
+    public_url("https://arxiv.org/abs/1234.5678")
+    resolves_to(monkeypatch, "198.18.0.29", "2606:4700:3033::ac43:d872")
+    public_url("https://www.erdosproblems.com/1")
+    # The proxy is configured for https only, and a bypassed host goes out directly.
+    resolves_to(monkeypatch, "198.18.0.93")
+    with pytest.raises(ValueError, match="placeholder"):
+        public_url("http://arxiv.org/abs/1234.5678")
+    monkeypatch.setenv("no_proxy", "arxiv.org")
+    with pytest.raises(ValueError, match="placeholder"):
+        public_url("https://arxiv.org/abs/1234.5678")
+
+
+@pytest.mark.parametrize("answers", [("10.0.0.1",), ("198.18.0.93", "192.168.1.1"), ("127.0.0.1",),
+                                     ("169.254.169.254",), ("198.18.0.93", "fd00::1")])
+def test_a_proxy_never_excuses_a_private_answer_or_a_literal_address(monkeypatch, answers):
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    resolves_to(monkeypatch, *answers)
+    with pytest.raises(ValueError, match="Private/local"):
+        public_url("https://example.org/")
+    # A literal placeholder address is a destination, not a name the proxy will resolve.
+    resolves_to(monkeypatch, "198.18.0.93")
+    with pytest.raises(ValueError, match="Private/local"):
+        public_url("https://198.18.0.93/")
+
+
+@pytest.mark.parametrize("failure,reason", [
+    (httpx.ConnectError("Offline through proxy.internal.example"), "ConnectError"),
+    (httpx.ReadTimeout("No answer from proxy.internal.example"), "Source request timed out"),
+    (httpx.HTTPStatusError("503 from proxy.internal.example", request=httpx.Request("GET", "https://example.org/"),
+                           response=httpx.Response(503)), "Source returned HTTP 503"),
+])
+def test_network_failure_is_a_recorded_source_gap(store, monkeypatch, failure, reason):
+    run = Orchestrator(store).create(Config(), workflow=Workflow.FIND)
 
     def unavailable(*args, **kwargs):
-        raise httpx.ConnectError("Offline")
+        raise failure
 
-    monkeypatch.setattr(WebTools, "_request", unavailable)
-    registry = ToolRegistry(store.run_dir(run.id), ToolConfig())
-    result = registry.execute(
-        ToolCall(name="web_search", arguments_json='{"query":"number theory"}'), run, 0
-    )
-    assert result["result"]["status"] == "ERROR"
-    assert (store.run_dir(run.id) / result["artifact"]).exists()
-
-
-@pytest.mark.parametrize(
-    "proof", ["by sorry", "by admit", "by exact sorryAx _ true", "by\n axiom fake : False"]
-)
-def test_lean_placeholders_never_pass(tmp_path, proof):
-    result = lean_check(proof, "True", tmp_path, ToolConfig())
-    assert result["status"] in {"REJECTED", "UNAVAILABLE"}
-    assert result["status"] != "KERNEL_CHECKED"
-
-
-def test_lean_unavailable_or_unpinned_is_not_success(tmp_path):
-    config = ToolConfig(lean_command="/nonexistent/lean")
-    assert lean_check("by trivial", "True", tmp_path, config)["status"] == "UNAVAILABLE"
-    assert lean_check("by trivial", None, tmp_path, config)["status"] == "UNAVAILABLE"
+    monkeypatch.setattr(WebTools, "download", unavailable)
+    collect_sources(store, run, [Citation(
+        url="https://example.org/paper", role="ORIGINAL_STATEMENT", locator="Problem 1",
+        excerpt="Is P(n) true?", explanation="The original statement.",
+    )])
+    [observation] = run.observations
+    assert observation["tool"] == "source_snapshot"
+    assert observation["result"]["status"] == "UNAVAILABLE"
+    # A transport error can name a private proxy: the record keeps its kind, not its text.
+    assert observation["result"]["reason"] == reason
+    assert (store.run_dir(run.id) / observation["artifact"]).exists()

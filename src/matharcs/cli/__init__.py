@@ -7,43 +7,21 @@ from typing import Annotated
 
 import typer
 
-from matharcs.cli.common import Execution, Mode, ReasoningMode, ReportLanguage, apply_options
+from matharcs.cli.agents import app as agents_app
 from matharcs.cli.exports import export, report
-from matharcs.cli.research import find, run, solve
-from matharcs.cli.review import organize, verify
-from matharcs.cli.tasks import resume, status, stop, submit
-from matharcs.cli.workspace import add, demo, doctor, init, problems, serve
+from matharcs.cli.research import find, formalize, organize, run, solve
+from matharcs.cli.tasks import resume, status, stop
+from matharcs.cli.workspace import add, doctor, init, problems, serve
 
 __all__ = [
-    "app",
-    "serve",
-    "init",
-    "doctor",
-    "add",
-    "problems",
-    "run",
-    "find",
-    "solve",
-    "submit",
-    "status",
-    "resume",
-    "verify",
-    "organize",
-    "report",
-    "export",
-    "stop",
-    "demo",
-    "Mode",
-    "Execution",
-    "ReasoningMode",
-    "ReportLanguage",
-    "apply_options",
+    "app", "serve", "init", "doctor", "add", "problems", "solve", "formalize", "find",
+    "organize", "run", "status", "resume", "report", "export", "stop",
 ]
 
 app = typer.Typer(
     no_args_is_help=True,
     pretty_exceptions_enable=False,
-    help="MathARCS · Collaborative mathematical research and formal verification.",
+    help="MathARCS · Autoformalization, Reasoning, and Collaborative Solving.",
 )
 
 
@@ -56,23 +34,12 @@ def main(
     ctx.obj = {"root": root.resolve(), "config": config}
 
 
-for command in (
-    serve,
-    init,
-    doctor,
-    add,
-    problems,
-    run,
-    find,
-    solve,
-    submit,
-    status,
-    resume,
-    verify,
-    organize,
-    report,
-    export,
-    stop,
-    demo,
+CORE, ASSIST, MANAGE = "Core workflows", "Assistants", "Workspace"
+for command, panel in (
+    (solve, CORE), (formalize, CORE), (run, CORE),
+    (find, ASSIST), (organize, ASSIST),
+    (serve, MANAGE), (init, MANAGE), (doctor, MANAGE), (add, MANAGE), (problems, MANAGE),
+    (status, MANAGE), (resume, MANAGE), (stop, MANAGE), (report, MANAGE), (export, MANAGE),
 ):
-    app.command()(command)
+    app.command(rich_help_panel=panel)(command)
+app.add_typer(agents_app, name="agents", rich_help_panel=MANAGE)

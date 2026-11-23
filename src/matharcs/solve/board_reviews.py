@@ -1,6 +1,6 @@
 """Append-only supervisor opinions bound to immutable board versions.
 
-These are Solve opinions, not independent verification or formal certificates.
+These are a supervisor's opinions, not formal certificates.
 """
 
 import json

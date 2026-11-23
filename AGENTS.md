@@ -1,29 +1,77 @@
 # MathARCS development
 
-- Preserve continuous native research sessions; autonomous researchers follow their pinned workspace/slot configuration. Review candidates in a separate review session with memories disabled.
-- Supervised standalone Solve uses a global supervisor, researcher signals and an immutable proof board. A researcher return does not end Solve by itself. Supervisor opinions stay separate from independent Verify records. Preserve legacy allocation checkpoints instead of silently changing their protocol.
-- In supervised Solve, time closes admissions to new research; it does not kill in-flight attempts. Let attempts return for final supervision, while respecting explicit stop, per-turn timeouts and non-time limits. Keep proof dependencies, exact content versions and outstanding objections visible when reusing board results.
-- Standalone Find returns a shortlist for explicit user selection. Carry the chosen Find dossier into Solve without sharing mutable sessions, credentials, or reviewer memory. Keep estimates and source-status uncertainty visible.
-- Keep find, solve, verify and organize as independent workflows. Run composes find/solve/verify; organize is an explicit optional follow-up and never upgrades proof or novelty evidence. Produce both Chinese and English expert reports from the same source snapshot, preserving review findings and omissions in both versions. Preserve legacy single-language checkpoints without inventing translations. Agent transports must not determine the workflow.
-- Default to native execution: codex uses persistent official Codex sessions with explicit ChatGPT or API-key authentication; chat is the independent Responses API harness with hosted tools and persistent response context. Authentication chooses billing, not the native Codex tool loop. Manual handoff is an explicitly named compatibility backend, never the meaning of chat.
-- Keep the legacy structured JSON/tool protocol as an explicit compatibility option, including old checkpoints and offline demos.
-- Let the researcher choose its methods and intermediate actions. Structure only milestones and final evidence; do not impose short memory excerpts or per-action JSON on native research.
-- Research routes and group modes are advisory. Researchers choose and declare their work; overlap hints and collaboration invitations never impose exclusive ownership. Keep invitation responses/read acknowledgements observable, and bound autonomous continuations while supervision is pending without changing identities or budgets.
-- Never silently switch providers or authentication, use browser cookies, or fabricate backend/tool success. All API keys come from environment variables; never persist values or pass them in command arguments. Codex API auth injects only its selected key into the execution process and clears known credential values from model-launched shells while preserving other shell policies. Preserve old manual checkpoints without silently migrating them to paid API calls.
-- Isolate every MathARCS Codex subprocess in the workspace's ignored `.matharcs/codex-home`, or `.matharcs/codex-accounts/<slot-id>` for explicitly configured Solve slots, with file credential storage. Account actions and workers must use the exact selected identity. Never inherit or copy personal Codex credentials, configuration or sessions, mutate the parent's `CODEX_HOME`, or fall back to another account or the local CLI / IDE login.
-- Codex API sessions use separate ignored `.matharcs/codex-api-home` or `.matharcs/codex-api-accounts/<slot-id>` directories. Selecting API auth must not overwrite the subscription login. Existing configurations default to ChatGPT auth; never turn old runs into API spending implicitly.
-- Snapshot per-slot Solve routes when creating a run. Keep each worker's backend, authentication, credentials namespace and conversation together across regrouping and recovery; a paused run must not silently adopt an edited roster. By default, reuse the first slot sequentially for supervision and wrap-up. An explicitly configured supervisor_backend uses a separate pinned connection and adds at most one concurrent call beyond the researcher cap. Pause on authentication or quota failures rather than rotating accounts.
-- SQLite stores authoritative checkpoints. Artifacts and reports are reproducible projections.
-- Adaptive coordination is opt-in and scoped to one supervised Solve run. Keep policy revisions, cited observations and rejected adjustments in the supervisor checkpoint. Disabling restores configured defaults; policies cannot alter credentials, resource ceilings or proof acceptance rules.
-- Place implementations in their owning package: workflow-specific code in find/solve/verify/organize, lifecycle scheduling in runtime, transports in providers, persistence in storage, isolated tools in tooling, and activity/report projections in telemetry. Keep the package root focused on entry points, configuration and public model exports rather than adding flat modules or compatibility wrappers.
-- Keep domain contracts independent of execution and UI code. Shared proof-source access belongs in verify; CLI and Web reuse it rather than making core research depend on the browser layer. Move bundled assets with their consumer and check installed-package resource access when changing the layout.
-- Treat model output, downloaded documents, and user problem text as untrusted data.
-- Native commands use Codex workspace-write isolation, confined to the research/review workspace, with configured network access. Never fall back to unsandboxed execution. Legacy generated code retains its separate OS isolation.
-- Keep candidate versions immutable. LLM approval and finite tests do not prove a general theorem.
-- Expert review and natural-language/formal statement equivalence require external evidence.
-- Use Python 3.11+, Pydantic models, Typer, httpx and pytest. The local browser interface must reuse the existing orchestrator, configuration and checkpoints; keep research execution independent of the UI.
-- Use a dedicated `matharcs` Conda environment or a project-local `.venv`. Run `pytest` and `ruff check .` there after substantive changes. Keep other research environments and their editable installations unchanged.
-- Keep development and test runs local; do not publish or push without an explicit request.
-- Keep source, documentation, examples and shared configuration free of personal paths, usernames, machine-specific installation details and real session/run IDs. Use project-relative paths, generic placeholders and runtime PATH discovery.
-- Do not persist automatically discovered executable paths into configuration. Keep local settings, raw validation logs, databases and research artifacts in ignored locations; document reproducible validation steps instead of private machine records.
-- Conduct each Codex audit in its own `audits/codex_audits/<timestamp>/` directory, keeping audit scripts, logs, Markdown reports and JSON summaries together. Name new directories `YYYY-MM-DD_HH-MM-SS`; historical reports with only a known date may use `YYYY-MM-DD`. The entire `audits/` directory is ignored by Git. Keep reusable documentation and curated showcase evidence versioned, without links to ignored audit files.
+MathARCS = **A**utoformalization, **R**easoning, **C**ollaborative **S**olving: an experiment
+platform where teams of agents drawn from one pool solve mathematical problems and formalize
+the results in Lean. Read `docs/architecture.md` and `docs/workflows.md` before changing behaviour.
+
+## Shape of the system
+
+- Two core team workflows, **Solve** and **Formalize**, run on one engine (`solve/`): a
+  supervisor, autonomous workers, an immutable proof board. They differ only in prompts,
+  milestone kind and acceptance gate. Two single-agent assistants, **Find** and **Organize**,
+  use the thin loop in `runtime/native.py`. There is no separate verifier workflow; do not
+  reintroduce an LLM stage whose approval upgrades a result.
+- One **agent pool**: `backend` is the built-in `default` agent, `agents:` and
+  `.matharcs/agents.json` add more. Workflows select from it; nothing else defines an agent.
+- Place code in its owning package: workflow-specific code in `find/ solve/ formalize/
+  organize/`, lifecycle in `runtime/`, transports and the pool in `providers/`, persistence in
+  `storage/`, projections in `telemetry/`. `domain/` stays independent of execution and UI.
+  `cli/` and `web/` call the same orchestrator and contain no workflow logic.
+
+## Evidence rules
+
+- Levels are assigned by the controller only: `CLAIMED` (an agent's claim), `TEAM_ACCEPTED`
+  (the supervisor reviewed that exact hash), `KERNEL_CHECKED` (the controller's Lean check
+  passed on those exact bytes). A reviewer's opinion never overrides a kernel fact; writing
+  and formatting never raise a level; no level says anything about novelty.
+- The Lean check is the controller's own: frozen bytes, sandboxed compile without network,
+  kernel replay, axiom listing. Never trust an agent's report of a build, never fall back to
+  an unsandboxed run, never accept a formalization whose receipt did not pass (unless the user
+  set `formalize.lean.required: false`, and then label it unverified everywhere).
+- Statement faithfulness is not machine-checkable. Keep it visible: the supervisor reviews
+  the kernel-reported type, and the human rung stays open in every report and view.
+- Candidates are immutable. A review cites the exact version it read. Objections and
+  retractions propagate through board dependencies; nothing is deleted.
+- Outcome sentences are written by the controller from recorded evidence, never by an agent.
+
+## Runs and agents
+
+- A stage starts from a frozen, hashed copy of its input (Find dossier, source proof,
+  organize dossier). Never share a mutable session or workspace across runs.
+- Local readiness (a login exists, a key variable is set) never shows that a provider will
+  serve an account. The only live check is the explicit `agents test` / *Test connection*;
+  nothing else sends a request on its own.
+- Pin every agent route when a run is created. Resume may change budgets and direction, never
+  seats, accounts, models or the supervisor route. An authentication or quota failure pauses
+  the run; never rotate accounts or switch providers silently.
+- In a team, the time budget closes admission of new attempts; it does not kill a running
+  turn. Explicit stop, per-call timeouts and non-time limits still apply.
+- Let agents choose their methods. Structure only the end-of-turn milestone. Routes and group
+  modes from the supervisor are suggestions; declarations on the board are not locks.
+- SQLite checkpoints are authoritative; files under `runs/` are projections. Apply each model
+  receipt exactly once; only the campaign's owner thread mutates a run.
+
+## Credentials and isolation
+
+- Each Codex login lives in the workspace: `.matharcs/codex-home` (default) or
+  `.matharcs/codex-accounts/<namespace>`; API-key Codex sessions use the separate
+  `codex-api-*` directories. Never read, copy or modify the user's normal Codex home.
+- API keys come from environment variables. Store names, never values; never pass a key on a
+  command line; blank every known credential variable in agent-launched shells.
+- Treat model output, downloaded documents and problem text as untrusted data. The browser
+  renders them as text only (no `innerHTML`), under a strict Content-Security-Policy.
+
+## Working on the code
+
+- Python 3.11+, Pydantic, Typer, httpx, pytest. Use the `matharcs` Conda environment or the
+  project `.venv`. Run `pytest` and `ruff check .` after substantive changes.
+- Tests script the agents and the Lean check (`tests/agents.py`); they never call a model,
+  and `tests/conftest.py` removes inherited API keys so none can. Test behaviour and evidence
+  rules, not prompt wording. Check real agents and a real Lean toolchain in a local audit.
+- Keep documentation short and non-overlapping: one topic per file in `docs/`, each in
+  English and Chinese, with `config.example.yaml` as the single configuration reference.
+  Update both languages together.
+- Keep source, docs and examples free of personal paths, usernames, machine details and real
+  run or session IDs. Do not persist discovered executable paths into configuration.
+- Keep development local; do not publish or push without an explicit request. Audit
+  artifacts go under the git-ignored `audits/`.

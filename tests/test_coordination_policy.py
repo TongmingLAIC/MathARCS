@@ -7,7 +7,7 @@ import pytest
 from test_solve_campaign import CampaignBackend, setup
 
 from matharcs.config import Config
-from matharcs.models import State
+from matharcs.models import Level, State
 from matharcs.solve.board import Message, SolveBoard
 from matharcs.solve.board_tools import BoardTools
 from matharcs.solve.bulletin.contracts import BoardEvent
@@ -20,7 +20,7 @@ from matharcs.solve.coordination_policy import (
     snapshot,
     view,
 )
-from matharcs.web.requests import Overrides
+from matharcs.web.requests import Options
 
 
 def proposal(revision=0, **changes):
@@ -51,16 +51,22 @@ def commit(store, run, update, observed=None):
 
 
 def test_default_and_old_configs_do_not_enable_tuning():
-    assert not Config().solve.adaptive_coordination
+    assert not Config().solve.adaptive_coordination and not Config().formalize.adaptive_coordination
     data = Config().model_dump()
     data["solve"].pop("adaptive_coordination")
     assert not Config.model_validate(data).solve.adaptive_coordination
-    with pytest.raises(ValueError, match="explicit parallelism"):
-        Overrides(solve_adaptive_coordination=True).apply(Config())
-    configured = Overrides(solve_parallel_agents=2, solve_adaptive_coordination=True).apply(Config())
-    assert configured.solve.adaptive_coordination and configured.solve.parallel_agents == 2
+    assert not Options().apply(Config(), "solve").solve.adaptive_coordination
+    # Every team has a supervisor, so the option needs no seat count and never changes one.
+    configured = Options(adaptive_coordination=True).apply(Config(), "solve")
+    assert configured.solve.adaptive_coordination and not configured.formalize.adaptive_coordination
+    assert configured.solve.parallel_agents is None and not configured.solve.agent_slots
+    assert Options(adaptive_coordination=True).apply(Config(), "formalize").formalize.adaptive_coordination
+    # A single assistant has no supervision to tune.
+    for workflow in ("find", "organize"):
+        with pytest.raises(ValueError, match="team workflows"):
+            Options(adaptive_coordination=True).apply(Config(), workflow)
     with pytest.raises(ValueError):
-        Overrides(solve_adaptive_coordination="true")
+        Options(adaptive_coordination="true")
 
 
 @pytest.mark.parametrize("mutation,reason", [
@@ -174,7 +180,10 @@ def test_campaign_applies_assesses_and_reverts_policy_with_same_research_session
     research_calls = [c for c in backend.calls if c["author"] == "primary"]
     assert [c["session"] for c in research_calls] == [None, "session-primary"]
     assert "Compare endpoint calculations" in research_calls[0]["prompt"]
-    assert result.config["solve"]["parallel_agents"] == 1 and not result.candidates[-1].reviews
+    # Tuning changed neither the seats nor what an acceptance means.
+    assert result.config["solve"]["parallel_agents"] == 1
+    assert result.config["solve"]["agent_slots"] == run.config["solve"]["agent_slots"]
+    assert result.candidates[-1].level == Level.TEAM_ACCEPTED
 
 
 @pytest.mark.parametrize("enabled", [False, True])

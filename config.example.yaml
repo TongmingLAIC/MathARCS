@@ -1,125 +1,106 @@
-# 复制为 config.yaml，在这里选择模型；运行命令只需指定研究任务。
+# MathARCS configuration. Copy to config.yaml; every key is optional and shown with its default.
+# 复制为 config.yaml 使用；所有键均可省略，下面给出的都是默认值。
+
+# ── The agent pool ─────────────────────────────────────────────────────────────
+# `backend` defines the built-in agent `default`. More agents go under `agents`, or are
+# added in the browser (Agent pool) / with `matharcs agents add` into .matharcs/agents.json.
+# 智能体池：backend 定义内置智能体 default；更多智能体写在 agents 下，或在浏览器/命令行添加。
 backend:
-  # codex: official Codex agent; chat: independent Responses API harness.
-  mode: codex
-  # Codex authentication: chatgpt (subscription) or api_key (OpenAI API billing).
-  # Both use the same native Codex tools. Keys stay in the launching environment.
-  codex_auth: chatgpt
-  codex_api_key_env: OPENAI_API_KEY
-  # Default for Codex subscription, Codex API key and OpenAI Responses agents.
+  mode: codex                 # codex: official Codex agent, local workspace + native tools
+                              # chat:  OpenAI-compatible Responses API, hosted tools
+  codex_auth: chatgpt         # chatgpt: subscription login · api_key: billed to an API key
+  codex_api_key_env: OPENAI_API_KEY   # NAME of the variable; a key value is never stored
   model: gpt-6-astra
   reasoning_effort: max
-  chat:
-    # 仅 mode: chat 时生效；可选 pro、standard，null 使用 API 默认值。
-    reasoning_mode: pro
-    api_key_env: OPENAI_API_KEY
-    base_url: https://api.openai.com/v1
-    poll_interval_seconds: 1
-    request_timeout_seconds: 30
-    tools:
-      - type: web_search
-      - type: code_interpreter
-        container:
-          type: auto
-
-  # 以下为运行设置。显式 null 可使用 MathARCS 独立 Codex 目录的默认配置。
-  execution: native
-  codex_command: codex
-  codex_profile: null
-  # null leaves supervised researchers without a per-attempt deadline.
-  # Original native/allocation turns use the remaining total budget.
-  native_turn_timeout_seconds: null
-  native_web_search: live
+  native_web_search: live     # live | cached | disabled
   native_network_access: true
-  # null inherits the isolated Codex defaults. Explicit Solve parallelism disables
-  # nested spawning; extra researchers are managed by the supervisor instead.
-  native_multi_agent: null
-  # Research only; independent reviewers always disable memories.
-  native_memories: null
-  native_max_log_bytes: 100000000
-  # Legacy structured calls only:
-  timeout_seconds: 300
-  max_retries: 2
+  native_turn_timeout_seconds: null   # null: a turn ends at its own natural milestone
+
+agents: []
+# agents:
+#   - id: codex-b                 # a second ChatGPT account; sign in on the Agent pool page
+#     label: Codex · account B
+#     backend: {mode: codex}
+#   - id: deep                    # shares a login (`default`: the workspace login), other model
+#     backend: {mode: codex, codex_identity: default, model: <model>}
+#   - id: codex-api               # the same Codex agent, billed to an API key
+#     backend: {mode: codex, codex_auth: api_key, codex_api_key_env: OPENAI_API_KEY}
+#   - id: responses               # Responses API with hosted tools (no local workspace)
+#     backend:
+#       mode: chat
+#       chat: {api_key_env: OPENAI_API_KEY, base_url: https://api.openai.com/v1}
+
+# ── Core workflows: a team each ────────────────────────────────────────────────
 solve:
-  # Explicit parallelism enables the supervisor/researcher/board workflow.
-  # allocation retains the old round-based scheduler for compatibility.
-  coordination: supervised
-  # Standalone native Solve only: simultaneous researchers across all groups (1–32).
-  # null preserves historical native delegation. An explicit cap routes all extra
-  # researchers through MathARCS; nested Codex spawning is disabled to enforce it.
-  parallel_agents: null
-  # Optional cap on active research groups (1–32), across which the above agents
-  # are shared. Requires parallel_agents; null follows the total researcher cap.
-  max_groups: null
-  # By default, supervision shares slot 1 sequentially. Requests wait for that slot;
-  # in-flight research is not cancelled to free it.
-  # Per-call supervision timeout; null lets a long proof review finish naturally.
+  agents: [default]           # seats, in order; repeat an id for parallel sessions of one
+                              # agent, e.g. [default, default, codex-b]
+  supervisor: null            # pool id of a dedicated supervisor; null: seat 1 supervises
+                              # in a separate conversation between its own turns
+  max_groups: null            # cap on simultaneously active research groups
   supervisor_timeout_seconds: 600
   board_review_interval_seconds: 300
-  # Opt-in: let the supervisor tune board curation suggestions and voluntary
-  # collaboration guidance within this run. Requires explicit parallel_agents.
+  adaptive_coordination: false  # let the supervisor tune review timing and advice (recorded)
+
+formalize:
+  agents: [default]           # Formalize seats must be Codex agents (they compile Lean locally)
+  supervisor: null            # may be any pool agent, including a Responses API one
+  max_groups: null
+  supervisor_timeout_seconds: 600
+  board_review_interval_seconds: 300
   adaptive_coordination: false
-  # Optional per-researcher connections (native standalone Solve only).
-  # Use the /agents page for browser tasks, or configure slots here for CLI Solve.
-  # With slots, parallel_agents must equal their count. See docs/agents.md.
-  agent_slots: []
-  # Optional dedicated native supervisor connection (same fields as backend).
-  # Requires supervised coordination and explicit researcher slots; adds at most
-  # one simultaneous call beyond parallel_agents. null preserves slot 1 sharing.
-  # See docs/agents.md for a subscription supervisor with four API researchers.
-  supervisor_backend: null
-discovery:
-  # Frozen Find dossier passed to a user-selected Solve task; skipped files are reported.
-  context_max_files: 300
+  lean:                       # the controller's own check of every submitted formalization
+    required: true            # refuse to start when this machine cannot run the check
+    command: lean
+    library_paths: []         # prebuilt libraries, e.g. [mathlib4/.lake/build/lib/lean, ...];
+                              # nothing is built or downloaded by the check
+    timeout_seconds: 600
+    memory_mb: 8192           # Lean's -M threshold, not a host-wide RAM cap; all of
+                              # Mathlib needs about 6 GB
+    address_space_mb: 32768
+    max_object_mb: 64
+    max_total_object_mb: 960
+
+# ── Assistants: one agent each ─────────────────────────────────────────────────
+find:
+  agent: null                 # null: the default agent
+  fetch_sources: true         # independently fetch cited sources and match the excerpts
+  max_sources: 12
+  source_timeout_seconds: 60
+  context_max_files: 300      # frozen dossier handed to the Solve task you choose
   context_max_file_bytes: 8000000
   context_max_total_bytes: 32000000
-  # Hosted Chat cannot read local files; send text inline once, with explicit omissions.
   chat_context_max_bytes: 256000
-resources:
-  # Shared by CLI and browser research jobs in this workspace, including after server restart.
-  max_concurrent_runs: 1
-  # Independent attached-source checks only; native agent-launched Lean stays inside its run.
-  max_concurrent_formal: 1
-  # Sampled local process-tree RSS: cooperative stop, NOT a hard memory quota.
-  memory_soft_limit_mb: null
-  # Wait before starting when Linux MemAvailable is below this threshold; 0 disables the gate.
-  min_available_memory_mb: 256
-  sample_interval_seconds: 2
+
+organize:
+  agent: null
+
+# ── Limits ─────────────────────────────────────────────────────────────────────
 budget:
-  max_wall_time_minutes: 180
-  finalize_minutes: 5  # Original native/allocation wrap-up; not used by supervised Solve.
-  # Native standalone Solve: keep checking/improving even after a complete claim.
-  solve_until_budget_exhausted: false
-  max_iterations: 50
+  max_wall_time_minutes: 180  # for teams: closes admission of new attempts; running ones finish
+  max_iterations: 50          # model calls across all agents of one run, supervision included
   max_input_tokens: null
   max_output_tokens: null
-  # null: provider account controls spending. Legacy 0 blocks ALL API-key billing,
-  # including Codex with codex_auth: api_key and any paid Solve slots.
-  max_external_cost_usd: null
+  solve_until_budget_exhausted: false  # keep checking after an accepted proof (Solve only)
+  allow_api_billing: true     # false refuses every agent that bills an API key
+
+resources:
+  max_concurrent_runs: 1      # shared by the CLI and the browser in this workspace
+  max_concurrent_formal: 1    # simultaneous controller Lean checks
+  memory_soft_limit_mb: null  # cooperative stop on sampled process-tree RSS
+  min_available_memory_mb: 256
+  sample_interval_seconds: 2
+
+# Controller-side source fetching (Find's citation checks, `matharcs add --url`).
 tools:
-  # Legacy structured tools only; native commands use Codex's runtime.
-  timeout_seconds: 15
-  # Legacy Python worker address space only, NOT a native/Lean/Lake/WSL RAM cap.
-  # See docs/resources.md (中文：docs/resources.cn.md).
-  memory_mb: 512
-  max_output_chars: 20000
   web_timeout_seconds: 15
   web_interval_seconds: 3
   max_download_bytes: 2000000
-  lean_command: lean
-verification:
-  # Independent milestone checks. See docs/evidence.md (中文：docs/evidence.cn.md).
-  fetch_sources: true
-  max_sources: 12
-  source_timeout_seconds: 60
-  formal_enabled: true
-  lean_command: lean
-  # Prebuilt library directories relative to this project; no automatic Lake build.
-  lean_library_paths: []
-  formal_timeout_seconds: 120
-  # Lean internal -M threshold; not a native-command or host-wide RAM cap.
-  formal_memory_mb: 2048
-  # OS virtual-address-space ceiling; includes reserved stacks and mapped libraries, not RSS.
-  formal_address_space_mb: 8192
-# Legacy structured memory only.
-memory_context_chars: 16000
+
+# Named OpenAI-compatible Responses providers that pool agents can reference with
+# `backend: {provider: <name>, model: ...}`.
+model_providers: {}
+# model_providers:
+#   lab:
+#     label: Lab gateway
+#     chat: {base_url: https://llm.example.org/v1, api_key_env: LAB_API_KEY, tools: []}
+#     models: [{id: lab-large, reasoning_efforts: [low, high], default_reasoning_effort: high}]

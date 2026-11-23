@@ -9,7 +9,6 @@ from pathlib import Path
 
 from matharcs.config import Config
 from matharcs.models import now
-from matharcs.providers.demo import DemoBackend
 from matharcs.providers.network import apply_network_environment
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.storage.core import Store, atomic_write, json_text
@@ -31,9 +30,7 @@ def execute(store, run_id, request):
     atomic_write(directory / "status.json", json_text({"state": "running", "time": now()}))
     try:
         apply_network_environment(store.root)
-        run = store.load(run_id)
-        backend = DemoBackend(run.environment.get("demo_case", "correct")) if run.mode == "demo" else None
-        engine = Orchestrator(store, backend)
+        engine = Orchestrator(store)
         if (directory / "stop.requested").exists():
             engine.stop(run_id)
         elif request["action"] == "resume":

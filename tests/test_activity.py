@@ -114,15 +114,15 @@ def test_resumed_transport_reporter_preserves_existing_bounded_projection(tmp_pa
 
 def test_collect_sources_records_controller_completion_without_claiming_source_success(tmp_path):
     from matharcs.config import Config
-    from matharcs.models import Citation, Problem
+    from matharcs.find.literature import collect_sources
+    from matharcs.models import Citation, Workflow
     from matharcs.runtime.orchestrator import Orchestrator
     from matharcs.storage.core import Store
-    from matharcs.verify.literature import collect_sources
 
     store = Store(tmp_path)
     config = Config()
     config.backend.native_network_access = False
-    run = Orchestrator(store).create(config, Problem(id="activity", title="Activity", statement="Test only"))
+    run = Orchestrator(store).create(config, workflow=Workflow.FIND)
     collect_sources(store, run, [])
     assert not read_run_activity(store.run_dir(run.id))["available"]
     collect_sources(store, run, [Citation(url="https://example.invalid/paper", role="ORIGINAL_STATEMENT",

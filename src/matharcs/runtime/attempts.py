@@ -1,4 +1,4 @@
-"""Durable native invocation receipts, accounting and interrupted-session recovery."""
+"""Durable invocation receipts and interrupted-session recovery for a single assistant."""
 
 from __future__ import annotations
 
@@ -9,10 +9,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from matharcs.config import Config
-from matharcs.models import Phase, Run, Workflow, now, uid
+from matharcs.models import Phase, Run, now, uid
 from matharcs.providers.base import BackendResult, BackendStatus
 from matharcs.providers.codex import NativeWorkBackend
-from matharcs.providers.registry import isolate_credentials, research_backend
 from matharcs.runtime import budget
 from matharcs.runtime.milestones import read_milestone
 from matharcs.runtime.workspace import NativeWorkspace
@@ -32,7 +31,6 @@ class NativeAttempts:
         self.store.save(run, "native_attempt_started", attempt=run.native.active_attempt)
         atomic_write(directory / "turn.json", json_text({
             "steering": run.native.steering, "started_at": now(),
-            "finalizing": run.native.finalization.status == "running",
         }))
         timeout = budget.remaining(run, config)
         if config.backend.native_turn_timeout_seconds is not None:
@@ -44,7 +42,8 @@ class NativeAttempts:
             self.workspaces.path(run),
             timeout,
             session_id=getattr(run.native, self.session_field(run)),
-            reviewer=run.phase in {Phase.VERIFY, Phase.ORGANIZE},
+            # An editorial session never inherits another conversation's memories.
+            reviewer=run.phase == Phase.ORGANIZE,
             cancelled=lambda: self.engine._cancelled(run, config),
             on_session=lambda value: self.remember_session(run, value),
         )
@@ -56,9 +55,6 @@ class NativeAttempts:
     def capture(self, run: Run, result: BackendResult, directory: Path) -> dict:
         milestone, error = None, None
         config = Config.model_validate(run.config)
-        primary = config.solve.agent_slots[0] if (
-            run.workflow == Workflow.SOLVE and config.solve.agent_slots
-        ) else None
         turn_path = directory / "turn.json"
         turn = json.loads(turn_path.read_text()) if turn_path.exists() else {}
         if result.status == BackendStatus.COMPLETED:
@@ -70,7 +66,6 @@ class NativeAttempts:
             "mode": run.mode,
             "model": config.backend.model,
             "provider": config.backend.provider or run.mode,
-            "slot_id": primary.id if primary else None,
             "result": asdict(result),
             "milestone": milestone,
             "checkpoint_error": error,
@@ -78,24 +73,15 @@ class NativeAttempts:
             # Use original turn time, not recovery time, for search freshness.
             "source_observed_at": turn.get("started_at"),
             "directory": str(directory.relative_to(self.store.run_dir(run.id))),
-            "finalizing": turn.get("finalizing", False),
         }
 
     def session_field(self, run: Run):
-        role = "reviewer" if run.phase == Phase.VERIFY else "solver"
-        suffix = "response_id" if run.mode == "chat" else "session_id"
-        return f"{role}_{suffix}"
+        return "solver_response_id" if run.mode == "chat" else "solver_session_id"
 
     def remember_session(self, run: Run, value: str):
         setattr(run.native, self.session_field(run), value)
-        self.store.save(
-            run,
-            "native_session_started",
-            backend=run.mode,
-            role=("organization" if run.phase == Phase.ORGANIZE
-                  else "review" if run.phase == Phase.VERIFY else "research"),
-            session_id=value,
-        )
+        self.store.save(run, "native_session_started", backend=run.mode,
+                        role=run.workflow.value, session_id=value)
 
     def queue(self, run: Run, receipt: dict):
         result = BackendResult(**receipt["result"])
@@ -117,11 +103,7 @@ class NativeAttempts:
         receipt = json.loads(path.read_text()) if path.is_file() else None
         if run.mode == "chat" and (not receipt or receipt["result"].get("pending")):
             config = Config.model_validate(run.config)
-            config.backend.mode = "chat"
-            backend = isolate_credentials(
-                self.engine.backend_override or research_backend(config.backend, self.store.root),
-                config, self.store.root,
-            )
+            backend = self.engine.backend(config)
             result = backend.recover_native(
                 directory,
                 budget.remaining(run, config),
@@ -137,9 +119,7 @@ class NativeAttempts:
             queue(run, receipt)
             return
         # A killed runner may not have reached the post-call receipt. Keep its session and
-        # logs, charge the unknown attempt, and let Codex inspect its own history on resume.
-        turn_path = directory / "turn.json"
-        turn = json.loads(turn_path.read_text()) if turn_path.is_file() else {}
+        # logs, charge the unknown attempt, and let the agent inspect its own history on resume.
         queue(
             run,
             {
@@ -154,6 +134,5 @@ class NativeAttempts:
                 "checkpoint_error": None,
                 "directory": run.native.active_attempt,
                 "recovered": True,
-                "finalizing": turn.get("finalizing", False),
             },
         )

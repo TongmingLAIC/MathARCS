@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from matharcs.config import Config
+from matharcs.models import Problem, Workflow
+from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.runtime.resources import Coordinator, process_tree_memory
 from matharcs.storage.core import Store
 from matharcs.telemetry.activity import ActivityReporter, read_activity
@@ -98,17 +100,30 @@ def test_queued_stop_does_not_enter_execution_or_stop_other_owner(processes):
     assert owner.poll() is None
 
 
-def test_crashed_executor_reclaims_only_its_identified_native_child(processes):
-    from matharcs.models import Problem, Workflow
+def open_attempt(store, workflow, relative="tasks/task-local/attempt-local"):
+    """A run whose agent turn was in flight: an assistant's attempt, or a team worker's."""
+    engine = Orchestrator(store)
+    if workflow == Workflow.FIND:
+        run = engine.create(Config(), workflow=workflow)
+        run.native.active_attempt = relative
+    else:
+        run = engine.create(Config(), workflow=workflow, problem=Problem(
+            id="attempt-test", title="Open attempt", statement="Test only"))
+        run.native.solve_team.active_attempts = [{
+            "task_id": "task-local", "worker_id": "primary", "group": "research", "role": "research",
+            "mode": "codex", "workspace": "workspace", "directory": relative,
+        }]
+    directory = store.run_dir(run.id) / relative
+    directory.mkdir(parents=True)
+    return run, directory
+
+
+@pytest.mark.parametrize("workflow", [Workflow.FIND, Workflow.SOLVE])
+def test_crashed_executor_reclaims_only_its_identified_native_child(processes, workflow):
     from matharcs.providers.codex import NativeWorkBackend
-    from matharcs.runtime.orchestrator import Orchestrator
 
     store, start = processes
-    run = Orchestrator(store).create(Config(), workflow=Workflow.SOLVE, problem=Problem(
-        id="orphan-test", title="Orphan recovery", statement="Test only"))
-    run.native.active_attempt = "tasks/task-local/attempt-local"
-    directory = store.run_dir(run.id) / run.native.active_attempt
-    directory.mkdir(parents=True)
+    run, directory = open_attempt(store, workflow)
     store.save(run, "test_native_orphan")
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(directory / "answer.md")],
                              start_new_session=True)
@@ -221,17 +236,12 @@ def test_activity_ignores_unknown_or_malformed_event_metadata(tmp_path):
     assert not read_activity(tmp_path / "activity.json")["available"]
 
 
-def test_web_detail_reads_safe_activity_without_reparsing_raw_event_log(tmp_path):
-    from matharcs.models import Problem, Workflow
-    from matharcs.runtime.orchestrator import Orchestrator
+@pytest.mark.parametrize("workflow", [Workflow.FIND, Workflow.SOLVE])
+def test_web_detail_reads_safe_activity_without_reparsing_raw_event_log(tmp_path, workflow):
     from matharcs.web.service import WebService
 
     store = Store(tmp_path)
-    run = Orchestrator(store).create(Config(), workflow=Workflow.SOLVE, problem=Problem(
-        id="activity-problem", title="Telemetry test", statement="A test statement"))
-    run.native.active_attempt = "tasks/task-example/attempt-example"
-    attempt = store.run_dir(run.id) / run.native.active_attempt
-    attempt.mkdir(parents=True)
+    run, attempt = open_attempt(store, workflow, "tasks/task-example/attempt-example")
     ActivityReporter(attempt).record("search", "completed", "not-public")
     (attempt / "codex.events.jsonl").write_text("Sensitive raw data must not enter the activity projection")
     store.save(run, "test_activity")

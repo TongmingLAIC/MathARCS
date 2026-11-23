@@ -1,3 +1,5 @@
+"""Create, drive, resume and stop experiments. One checkpoint per run is authoritative."""
+
 from __future__ import annotations
 
 import importlib.metadata
@@ -9,112 +11,110 @@ import yaml
 from matharcs import __version__
 from matharcs.config import Config
 from matharcs.find import discovery
+from matharcs.formalize import lean
+from matharcs.formalize import source as formal_source
 from matharcs.models import (
     Candidate,
     CandidateInput,
     DiscoveryContext,
-    LiteratureSearch,
+    FormalizationSource,
     OrganizationContext,
     Phase,
     Problem,
     Run,
     State,
     Workflow,
+    digest,
     now,
     uid,
 )
 from matharcs.organize import workflow as organization
-from matharcs.providers.base import AgentBackend
+from matharcs.providers.pool import AgentPool, assign, ensure_billing_allowed
+from matharcs.providers.registry import isolate_credentials, research_backend
 from matharcs.runtime import budget
 from matharcs.runtime.resources import Coordinator, run_admission
-from matharcs.runtime.workflows import ACTIVE
+from matharcs.runtime.workflows import ACTIVE, WORKFLOW_PHASE
+from matharcs.solve.candidates import CandidateStore
+from matharcs.solve.lifecycle import cut_short, reopen
 from matharcs.storage.core import Store, atomic_write
 from matharcs.telemetry.reporting import report
-from matharcs.verify.candidates import CandidateStore
 
 
 class Orchestrator:
-    def __init__(self, store: Store, backend: AgentBackend | None = None):
+    def __init__(self, store: Store, backend=None):
         self.store = store
+        # Tests and offline tooling inject a transport; real runs resolve one per agent route.
         self.backend_override = backend
         self.candidates = CandidateStore(store)
+
+    def backend(self, config: Config, settings=None):
+        """Transport for one pinned route, with every known credential name excluded."""
+        backend = self.backend_override or research_backend(
+            settings or config.backend, self.store.root
+        )
+        return isolate_credentials(backend, config, self.store.root)
 
     def create(
         self,
         config: Config,
         problem: Problem | None = None,
         source: str | None = None,
-        mode: str | None = None,
-        proof: str | None = None,
-        workflow: Workflow = Workflow.PIPELINE,
+        *,
+        workflow: Workflow,
         discovery_request: str | None = None,
         discovery_count: int = 5,
-        candidate: CandidateInput | None = None,
         discovery_context: DiscoveryContext | None = None,
         discovery_files: dict[str, bytes] | None = None,
+        formal: FormalizationSource | None = None,
         organization_context: OrganizationContext | None = None,
         organization_files: dict[str, bytes] | None = None,
         organization_candidates: list[Candidate] | None = None,
-        review_literature: list[LiteratureSearch] | None = None,
+        agents: list[str] | None = None,
+        supervisor: str | None = None,
+        agent: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        direction: str | None = None,
     ) -> Run:
         workflow = Workflow(workflow)
-        if workflow == Workflow.SOLVE:
-            from matharcs.solve.routes import primary_config
-
-            config = primary_config(Config.model_validate(config.model_dump(mode="json")))
-            if config.solve.agent_slots:
-                if mode is not None and mode != config.backend.mode:
-                    raise ValueError("Solve's primary backend is selected by its first agent slot")
-            if config.budget.max_external_cost_usd == 0 and any(
-                backend.uses_api_key for backend in config.solve.configured_backends
-            ):
-                raise ValueError("API-funded agent slots or supervisor are blocked by max_external_cost_usd: 0")
-        if workflow == Workflow.ORGANIZE:
-            if not (problem and organization_context and organization_files and organization_candidates):
-                raise ValueError("Organize requires a frozen reviewed source; use organize(config, source_run_id)")
-            if proof or candidate or discovery_context:
-                raise ValueError("Organize cannot submit a new candidate or change research context")
-        elif any(value is not None for value in (organization_context, organization_files, organization_candidates)):
+        direction = direction.strip() if direction and direction.strip() else None
+        if direction and workflow == Workflow.ORGANIZE:
+            raise ValueError("Organize takes editorial instructions, not a research direction")
+        if workflow == Workflow.FIND and problem:
+            raise ValueError("Find takes selection criteria, not a problem")
+        if workflow in {Workflow.SOLVE, Workflow.FORMALIZE} and not problem:
+            raise ValueError(f"{workflow.value.capitalize()} requires a precise problem statement")
+        if workflow == Workflow.ORGANIZE and not (
+            problem and organization_context and organization_files and organization_candidates
+        ):
+            raise ValueError("Organize requires a frozen source; use organize(config, source_run_id)")
+        if workflow != Workflow.ORGANIZE and any(
+            value is not None for value in (organization_context, organization_files, organization_candidates)
+        ):
             raise ValueError("Organization context belongs only to an Organize task")
         if discovery_context is not None and (workflow != Workflow.SOLVE or discovery_files is None):
-            raise ValueError("Discovery context is only attached to a selected Solve task")
-        if workflow == Workflow.FIND and (problem or proof or candidate):
-            raise ValueError("Finding takes selection criteria, not a problem or proof")
-        if workflow == Workflow.SOLVE and (not problem or proof or candidate):
-            raise ValueError("Solving requires a problem, without an input proof")
-        if workflow == Workflow.VERIFY and (not problem or not (proof or candidate)):
-            raise ValueError("Verification requires a problem and a proof/candidate")
-        if proof and candidate:
-            raise ValueError("Supply either a proof or a candidate")
-        chosen_mode = mode or config.backend.mode
-        if workflow == Workflow.SOLVE and config.solve.parallel_agents is not None and (
-            chosen_mode not in {"codex", "work", "chat"} or config.backend.execution != "native"
-        ):
-            raise ValueError("Solve parallelism requires an automatic native backend")
-        selected_backend = config.backend.model_copy(update={"mode": chosen_mode})
-        if selected_backend.uses_api_key and config.budget.max_external_cost_usd == 0:
-            raise ValueError(
-                "API usage is metered; max_external_cost_usd: 0 forbids it. "
-                "Set this legacy restriction to null to use your API account limits."
-            )
-        if chosen_mode == "chat" and config.backend.execution == "structured":
-            raise ValueError(
-                "Chat API uses native execution; use manual for old structured handoffs"
-            )
-        if workflow != Workflow.PIPELINE and config.backend.execution != "native":
-            raise ValueError("Independent find/solve/verify/organize workflows require native execution")
+            raise ValueError("A Find dossier is only attached to the Solve task chosen from it")
+        if formal is not None and workflow != Workflow.FORMALIZE:
+            raise ValueError("A source proof belongs only to a Formalize task")
+        # Pin every agent route now. Later pool edits never move a saved conversation.
+        config = assign(
+            Config.model_validate(config.model_dump(mode="json")), workflow,
+            AgentPool.load(self.store.root, config), agents=agents, supervisor=supervisor,
+            agent=agent, model=model, reasoning_effort=reasoning_effort,
+        )
+        if workflow == Workflow.FORMALIZE:
+            self._formalize_preflight(config)
         run = Run(
             id=uid("run"),
-            mode=chosen_mode,
-            interface_version=2,
+            mode=config.backend.mode,
             workflow=workflow,
+            phase=WORKFLOW_PHASE[workflow],
             discovery_request=discovery_request,
             discovery_count=discovery_count,
-            execution="structured" if mode == "demo" else config.backend.execution,
             problem=problem,
             discovery_context=discovery_context,
+            formal_source=formal,
             organization_context=organization_context,
-            review_literature=review_literature or [],
             source=source,
             config=config.model_dump(mode="json"),
             environment={
@@ -127,59 +127,89 @@ class Orchestrator:
                 },
             },
         )
-        if run.execution == "native":
-            run.usage.external_cost_usd = None  # Inherited third-party tools are not metered here.
-        if run.execution == "native" and problem:
-            run.phase = Phase.SOLVE
-        if proof or candidate:
-            if not problem:
-                raise ValueError("Verification requires a problem statement")
-            self._candidate(run, candidate or CandidateInput(claim=problem.statement, proof=proof))
-            run.phase = Phase.VERIFY
-            run.native.review_only = True
+        # A direction given with the task stands until `resume --message` replaces it. The
+        # problem statement itself is never changed by it.
+        run.native.steering = direction
+        root = self.store.run_dir(run.id)
         if discovery_context is not None:
-            root = self.store.run_dir(run.id)
             root.mkdir(parents=True, exist_ok=True)
             discovery.save(root, discovery_context, discovery_files)
         if organization_context is not None:
-            root = self.store.run_dir(run.id)
             root.mkdir(parents=True, exist_ok=True)
-            run.phase = Phase.ORGANIZE
             run.candidates = [value.model_copy(deep=True) for value in organization_candidates]
             organization.save(root, organization_context, organization_files)
         self.store.save(run, "created")
-        atomic_write(self.store.run_dir(run.id) / "config.yaml", yaml.safe_dump(run.config))
+        atomic_write(root / "config.yaml", yaml.safe_dump(run.config))
         report(self.store, run)
         return run
 
-    def solve_discovered(self, config: Config, source_run_id: str, problem_id: str, expected_sha256=None):
-        """A user choice starts an independent solver with an immutable Find dossier."""
+    def _formalize_preflight(self, config: Config):
+        team = config.formalize
+        if any(slot.backend.mode != "codex" for slot in team.agent_slots) or (
+            not team.agent_slots and config.backend.mode != "codex"
+        ):
+            raise ValueError(
+                "Formalize seats need a local workspace to write and compile Lean, so they must "
+                "be Codex agents. A Responses API agent can still be the supervisor."
+            )
+        status = lean.preflight(team.lean, self.store.root)
+        if team.lean.required and not status["available"]:
+            raise ValueError(
+                (status["reason"] or "The independent Lean check is unavailable")
+                + " Set formalize.lean.required: false only to collect unchecked drafts."
+            )
+
+    def solve_discovered(self, config: Config, source_run_id: str, problem_id: str,
+                         expected_sha256=None, **selection) -> Run:
+        """A user choice starts an independent Solve task with an immutable Find dossier."""
         with self.store.lock(source_run_id):
             source = self.store.load(source_run_id)
             problem = discovery.choose(source, problem_id, expected_sha256)
             context, files = discovery.capture(self.store, source, problem, config)
-        return self.create(config, problem=problem, workflow=Workflow.SOLVE,
-                           discovery_context=context, discovery_files=files)
+        return self.create(config, problem, workflow=Workflow.SOLVE,
+                           discovery_context=context, discovery_files=files, **selection)
 
-    def organize(self, config: Config, source_run_id: str, language="zh", instructions=None) -> Run:
-        """Start a fresh editorial session from an immutable, explicitly reviewed source."""
-        if config.backend.execution != "native":
-            raise ValueError("Organize requires native execution")
+    def formalize(self, config: Config, *, from_run: str | None = None,
+                  candidate_id: str | None = None, problem: Problem | None = None,
+                  proof: str | None = None, **selection) -> Run:
+        """Formalize a Solve result, a supplied proof, or a bare statement."""
+        if from_run and (problem or proof):
+            raise ValueError("Formalize a saved Solve result or a problem you supply, not both")
+        if from_run:
+            with self.store.lock(from_run):
+                source = self.store.load(from_run)
+                frozen = formal_source.from_run(self.store, source, candidate_id)
+                problem = source.problem.model_copy(deep=True)
+        else:
+            if not problem:
+                raise ValueError("Formalize requires a Solve task or a problem statement")
+            frozen = (
+                formal_source.from_proof(CandidateInput(claim=problem.statement, proof=proof))
+                if proof and proof.strip() else None
+            )
+        return self.create(config, problem, workflow=Workflow.FORMALIZE, formal=frozen, **selection)
+
+    def organize(self, config: Config, source_run_id: str, language="zh", instructions=None,
+                 **selection) -> Run:
+        """Start a fresh editorial session from an immutable snapshot of saved research."""
+        # The dossier limit depends on the transport of the assistant that will read it.
+        pinned = assign(Config.model_validate(config.model_dump(mode="json")), Workflow.ORGANIZE,
+                        AgentPool.load(self.store.root, config), **selection)
         with self.store.lock(source_run_id):
             source = self.store.load(source_run_id)
-            context, files = organization.capture(self.store, source, config, language, instructions)
+            context, files = organization.capture(self.store, source, pinned, language, instructions)
             problem = source.problem.model_copy(deep=True)
             candidates = [value.model_copy(deep=True) for value in source.candidates]
-        return self.create(config, problem=problem, workflow=Workflow.ORGANIZE,
+        return self.create(config, problem, workflow=Workflow.ORGANIZE,
                            organization_context=context, organization_files=files,
-                           organization_candidates=candidates)
+                           organization_candidates=candidates, **selection)
 
     def export_organized(self, run_id: str) -> Run:
-        """Retry local exports without invoking a model or changing verification."""
+        """Retry local exports without invoking a model."""
         with self.store.lock(run_id):
             run = self.store.load(run_id)
             if run.workflow != Workflow.ORGANIZE or run.organization_report is None:
-                raise ValueError("This task has no organized report to export")
+                raise ValueError("This task has no organized manuscript to export")
             if run.active_since or run.native.active_attempt or run.native.pending_result:
                 raise ValueError("Wait for the organization task to finish before exporting")
             organization.export(self.store, run)
@@ -193,11 +223,6 @@ class Orchestrator:
         return self.store.run_dir(run.id) / "stop.requested"
 
     def _pause(self, run: Run, reason: str, state=State.PAUSED):
-        if (run.native.finalization.status == "running"
-                and not (run.native.active_attempt or run.native.pending_result)):
-            from matharcs.runtime.finalization import SolveFinalizer
-
-            SolveFinalizer(self).fallback(run, Config.model_validate(run.config), reason)
         budget.settle(run)
         run.state, run.stop_reason = state, reason
         self.store.save(run, "paused", reason=reason)
@@ -206,7 +231,7 @@ class Orchestrator:
 
     def _finish(self, run: Run, reason: str):
         run.state, run.phase = State.REPORTING, Phase.REPORT
-        run.stop_reason = reason
+        run.stop_reason = run.outcome = reason
         budget.settle(run)
         self.store.save(run, "reporting")
         organization.export(self.store, run)
@@ -227,12 +252,17 @@ class Orchestrator:
         else:
             run.usage.unknown_calls += 1
 
+    def _candidate(self, run: Run, content: CandidateInput, formal=None):
+        return self.candidates.add(run, content, formal)
+
     def drive(self, run_id: str) -> Run:
         with self.store.lock(run_id):
             run = self.store.load(run_id)
             try:
                 if run.state in (State.COMPLETED, State.CANCELLED):
                     return run
+                config = Config.model_validate(run.config)
+                ensure_billing_allowed(config, run.workflow)
                 # Settle a crashed worker before waiting; queue time is not research time.
                 if run.active_since:
                     resources = Coordinator(self.store).snapshot(run.id)
@@ -247,152 +277,53 @@ class Orchestrator:
                         timing_basis="last_resource_sample" if observed is not None else "wall_clock",
                         excluded_unobserved_seconds=max(0, wall_elapsed - run.elapsed_seconds),
                     )
-                with run_admission(self.store, run, Config.model_validate(run.config)) as admitted:
+                with run_admission(self.store, run, config) as admitted:
                     if not admitted:
                         return self._pause(run, "Resource wait cancelled; resume to continue")
-                    return self._drive(run)
+                    from matharcs.runtime.native import NativeRunner
+
+                    return NativeRunner(self).drive(run)
             except KeyboardInterrupt:
                 return self._pause(run, "Interrupted; resume to continue")
             except Exception as error:
                 run.last_error = f"{type(error).__name__}: {error}"
                 return self._pause(run, "Execution error; state preserved", State.FAILED)
 
-    def _drive(self, run: Run) -> Run:
-        if run.state in (State.COMPLETED, State.CANCELLED):
-            return run
-        if run.phase == Phase.REPORT:
-            self._finish(run, run.stop_reason or "Recovered report generation")
-            return run
-        if run.execution == "native":
-            from matharcs.runtime.native import NativeRunner
-
-            return NativeRunner(self).drive(run)
-        from matharcs.runtime.structured import StructuredRunner
-
-        return StructuredRunner(self).drive(run)
-
-    def _check_candidate_file(self, run: Run):
-        return self.candidates.check(run)
-
-    @staticmethod
-    def _review_observations(run: Run) -> list[dict]:
-        return CandidateStore.observations(run)
-
-    def _candidate(self, run: Run, content: CandidateInput):
-        return self.candidates.add(run, content)
-
-    def submit(self, run_id: str, text: str) -> Run:
+    def resume(self, run_id: str, config: Config | None = None, message: str | None = None) -> Run:
+        """Continue a checkpoint. Budgets and limits may change; agent routes never do."""
         with self.store.lock(run_id):
             run = self.store.load(run_id)
-            if run.state != State.WAITING_FOR_USER or run.mode != "manual":
-                raise ValueError("This run is not waiting for a manual response")
-            with run_admission(self.store, run, Config.model_validate(run.config)) as admitted:
-                if not admitted:
-                    return self._pause(run, "Resource wait cancelled; response not applied")
-                return self._submit(run, text)
-
-    def _submit(self, run: Run, text: str) -> Run:
-        if run.execution == "native":
-            from matharcs.runtime.native import NativeRunner
-
-            return NativeRunner(self).submit(run, text)
-        from matharcs.runtime.structured import StructuredRunner
-
-        runner = StructuredRunner(self)
-        response = runner.validate(run, text)  # Invalid input must not change state.
-        config = Config.model_validate(run.config)
-        reason = budget.exhausted(run, config)
-        if reason:
-            return self._pause(run, reason)
-        run.active_since = now()
-        run.usage.unknown_calls += 1
-        runner.accept(run, response)
-        try:
-            return self._drive(run)
-        except KeyboardInterrupt:
-            return self._pause(run, "Interrupted while applying response")
-        except Exception as error:
-            run.last_error = f"{type(error).__name__}: {error}"
-            return self._pause(run, "Execution error; state preserved", State.FAILED)
-
-    def resume(
-        self,
-        run_id: str,
-        mode: str | None = None,
-        config: Config | None = None,
-        message: str | None = None,
-    ) -> Run:
-        with self.store.lock(run_id):
-            run = self.store.load(run_id)
-            previous_config = Config.model_validate(run.config)
-            requested_config = config or previous_config
-            requested_backend = requested_config.backend.model_copy(update={"mode": mode or run.mode})
-            if requested_config.budget.max_external_cost_usd == 0 and (
-                requested_backend.uses_api_key
-                or (run.workflow == Workflow.SOLVE and any(
-                    backend.uses_api_key for backend in requested_config.solve.configured_backends
-                ))
-            ):
-                raise ValueError("API usage is blocked by max_external_cost_usd: 0")
-            if run.execution == "native" and run.mode in {"codex", "work"} and requested_backend.mode in {"codex", "work"}:
-                before, after = previous_config.backend, requested_backend
-                if (before.codex_auth, before.codex_identity, before.api_key_env_name) != (
-                    after.codex_auth, after.codex_identity, after.api_key_env_name
-                ):
-                    raise ValueError("Start a new run to change Codex authentication or account namespace")
-            if run.workflow == Workflow.SOLVE:
+            previous = Config.model_validate(run.config)
+            if config is not None:
                 from matharcs.solve.routes import validate_resume_routes
 
-                previous = Config.model_validate(run.config)
-                if config is not None:
-                    config = Config.model_validate(config.model_dump(mode="json"))
-                validate_resume_routes(previous, config or previous, mode)
-            if run.state == State.COMPLETED and not (message and run.execution == "native"):
+                config = Config.model_validate(config.model_dump(mode="json"))
+                validate_resume_routes(previous, config, run.workflow)
+                ensure_billing_allowed(config, run.workflow)
+            # Work that a limit cut short continues once the limit is raised.
+            extended = not message and cut_short(run, config or previous)
+            if run.state == State.COMPLETED and not (message or extended):
                 return run
-            if config:
-                from matharcs.runtime.finalization import SolveFinalizer
-
-                if (run.native.solve_team.active_attempts or run.native.solve_team.pending_receipts) and (
-                    config.backend.mode != run.mode or config.backend.provider != run.config.get("backend", {}).get("provider")
-                ):
-                    raise ValueError("Recover all Solve team attempts before switching providers")
-                SolveFinalizer(self).reset_for_extension(run, config)
-            if message and run.execution == "native":
+            if extended:
+                run.outcome, run.phase = None, WORKFLOW_PHASE[run.workflow]
+                reopen(run, direction=False)
+            if message:
                 run.native.steering = message
                 if not (run.native.active_attempt or run.native.pending_result):
-                    run.task_id = (run.native.finalization.task_id
-                                   if run.native.finalization.status == "running" else None)
-                    run.prompt_path = None
+                    run.task_id, run.prompt_path = None, None
+                # A new direction reopens the work. Without one (or a raised limit, above), a
+                # run that stopped while writing its record just finishes the record: no
+                # model is called again.
+                run.outcome = None
                 if run.phase == Phase.REPORT:
-                    if run.workflow == Workflow.FIND:
-                        run.phase = Phase.FIND
-                    elif run.workflow == Workflow.VERIFY:
-                        run.phase = Phase.VERIFY
-                    elif run.workflow == Workflow.ORGANIZE:
-                        run.phase = Phase.ORGANIZE
-                    else:
-                        run.phase = Phase.SOLVE if run.problem else Phase.FIND
-                        run.native.review_only = False
-            if mode and mode != run.mode:
-                if (run.native.active_attempt or run.native.pending_result
-                        or run.native.solve_team.active_attempts or run.native.solve_team.pending_receipts):
-                    raise ValueError("Recover the pending attempt before switching backends")
-                if mode == "chat" and run.execution != "native":
-                    raise ValueError("Legacy structured runs use manual or codex, not Chat API")
-                effective = config or Config.model_validate(run.config)
-                if effective.backend.model_copy(update={"mode": mode}).uses_api_key and effective.budget.max_external_cost_usd == 0:
-                    raise ValueError("API usage is blocked by max_external_cost_usd: 0")
-                previous = run.mode
-                run.mode = mode
-                run.config["backend"]["mode"] = mode
-                self.store.save(run, "explicit_mode_switch", previous=previous, new=mode)
-            if config:
+                    run.phase = WORKFLOW_PHASE[run.workflow]
+                if run.workflow.team:
+                    reopen(run, direction=True)
+            if config is not None:
                 run.config = config.model_dump(mode="json")
-                run.config["backend"]["execution"] = run.execution
-                run.config["backend"]["mode"] = run.mode if run.mode != "demo" else "manual"
                 atomic_write(self.store.run_dir(run.id) / "config.yaml", yaml.safe_dump(run.config))
             self._stop_file(run).unlink(missing_ok=True)
-            run.state = ACTIVE.get(run.phase, State.REPORTING)
+            run.state = State.REPORTING if run.phase == Phase.REPORT else ACTIVE[run.phase]
             run.stop_reason = None
             run.last_error = None
             self.store.save(run, "resumed")
@@ -406,21 +337,39 @@ class Orchestrator:
         try:
             with self.store.lock(run_id):
                 run = self.store.load(run_id)
-                if run.native.finalization.status == "running":
-                    from matharcs.runtime.finalization import SolveFinalizer
-
-                    SolveFinalizer(self).fallback(run, Config.model_validate(run.config),
-                                                 "Stopped by user during finalization")
+                # No local process holds the run (we got its lock), but a hosted Responses
+                # call may still be running and billing. The stop marker makes recovery
+                # cancel it instead of polling it to completion.
                 if run.mode == "chat" and run.native.active_attempt:
                     from matharcs.runtime.native import NativeRunner
 
                     runner = NativeRunner(self)
-                    runner.recover(run)  # The stop marker makes recovery cancel the remote call.
+                    runner.recover(run)
                     if run.native.pending_result:
                         runner.apply(run)
                     if run.state == State.COMPLETED:
                         return run
+                elif run.workflow.team and any(
+                    attempt.get("mode", run.mode) == "chat"
+                    for attempt in run.native.solve_team.active_attempts
+                ):
+                    from matharcs.runtime.native import NativeRunner
+                    from matharcs.solve.board import SolveBoard
+                    from matharcs.solve.campaign import SolveCampaign
+
+                    SolveCampaign(NativeRunner(self)).recover(
+                        run, Config.model_validate(run.config), SolveBoard(self.store, run.id)
+                    )
                 self._pause(run, "Stopped by user", State.CANCELLED)
         except ValueError:
             pass  # The active process observes the marker and writes its own checkpoint.
         return self.store.load(run_id)
+
+
+def problem_from_text(statement: str, title: str | None = None) -> Problem:
+    """A user-typed problem, identified by its exact text."""
+    if not statement or not statement.strip():
+        raise ValueError("The problem statement cannot be empty")
+    return Problem(id=f"prompt-{digest(statement)[:12]}",
+                   title=(title or statement.strip().splitlines()[0][:100]).strip(),
+                   statement=statement)

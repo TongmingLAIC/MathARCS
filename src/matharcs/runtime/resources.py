@@ -211,12 +211,16 @@ class Coordinator:
             run = self.store.load(entry["run_id"])
         except ValueError:
             return
-        if run.mode in {"codex", "work"} and run.native.active_attempt:
-            from matharcs.providers.codex import NativeWorkBackend
+        from matharcs.providers.codex import NativeWorkBackend
 
+        attempts = [run.native.active_attempt] if run.mode == "codex" and run.native.active_attempt else []
+        # Every seat of a team is its own Codex process tree.
+        attempts += [attempt["directory"] for attempt in run.native.solve_team.active_attempts
+                     if attempt.get("mode", run.mode) == "codex"]
+        for directory in attempts:
             # PID start time, command output path and private process-group checks
             # must all succeed; never signal a process based only on its PID.
-            NativeWorkBackend.stop_orphan(safe_path(self.store.run_dir(run.id), run.native.active_attempt))
+            NativeWorkBackend.stop_orphan(safe_path(self.store.run_dir(run.id), directory))
 
     @contextmanager
     def transaction(self):

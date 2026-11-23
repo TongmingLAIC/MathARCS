@@ -9,7 +9,7 @@ from dataclasses import replace
 import pytest
 
 from matharcs.config import Config
-from matharcs.models import Problem, Run, State, Workflow
+from matharcs.models import Level, Problem, State, Workflow
 from matharcs.providers.base import BackendResult, BackendStatus
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.solve.board import Message, SolveBoard
@@ -94,8 +94,10 @@ class CampaignBackend:
                 self.active.remove(author)
 
 
-def setup(store, backend, *, calls=20, parallel=1):
+def setup(store, backend, *, calls=20, parallel=1, mode="codex"):
     config = Config()
+    # Seats are pinned from this route when the run is created; it cannot be switched later.
+    config.backend.mode = mode
     config.solve.parallel_agents = parallel
     config.budget.max_iterations = calls
     config.budget.max_wall_time_minutes = 3
@@ -104,15 +106,20 @@ def setup(store, backend, *, calls=20, parallel=1):
     return engine, run
 
 
-def test_complete_requires_supervisor_review_and_preserves_separate_verify(store):
+def test_complete_requires_supervisor_review_and_stays_a_team_opinion(store):
     backend = CampaignBackend()
     engine, created = setup(store, backend)
+    # One seat of the default agent is still a supervised team.
+    assert [slot["id"] for slot in created.config["solve"]["agent_slots"]] == ["default"]
     run = engine.drive(created.id)
     assert run.state == State.COMPLETED, run.last_error
     campaign = run.native.solve_team.campaign
     assert campaign.closed and campaign.accepted_candidate_id == run.candidates[-1].id
     assert campaign.candidate_reviews[-1]["verdict"] == "accepted"
-    assert not run.candidates[-1].reviews
+    # The supervisor's acceptance is a review by another session, never a machine check.
+    assert run.candidates[-1].level == Level.TEAM_ACCEPTED and run.candidates[-1].formal is None
+    assert "team review" in run.stop_reason and "not a formal verification" in run.stop_reason
+    assert set(run.native.solve_team.workers) == {"primary"}
     assert backend.research_turns == 1 and run.iteration == len(backend.calls) == 3
     assert run.usage.input_tokens == 30
     assert run.native.solve_team.supervisor_usage.input_tokens == 20
@@ -132,7 +139,7 @@ def test_accepted_solution_can_omit_routes_without_another_model_call(store):
     assert campaign.closed and campaign.accepted_candidate_id == run.candidates[-1].id
     assert not campaign.dispatch
     assert backend.research_turns == 1 and len(backend.calls) == 3
-    assert not run.candidates[-1].reviews
+    assert run.candidates[-1].level == Level.TEAM_ACCEPTED
 
 
 def test_acceptance_without_routes_drains_and_reviews_an_active_peer(store):
@@ -165,7 +172,8 @@ def test_acceptance_without_routes_drains_and_reviews_an_active_peer(store):
     assert campaign.closed and not campaign.dispatch and not run.native.solve_team.active_attempts
     assert backend.research_turns == 2 and len(backend.calls) == 5
     assert "Purpose: closing" in backend.calls[-1]["prompt"]
-    assert not any(candidate.reviews for candidate in run.candidates)
+    assert {candidate.level for candidate in run.candidates} == {Level.TEAM_ACCEPTED}
+    assert set(run.native.solve_team.workers) == {"primary", "slot-default-2"}
 
 
 @pytest.mark.parametrize(("case", "expected"), [
@@ -207,9 +215,30 @@ def test_rejected_claim_gets_new_route_and_same_research_session(store):
     assert run.state == State.COMPLETED, run.last_error
     assert backend.research_turns == 2
     assert [r["verdict"] for r in run.native.solve_team.campaign.candidate_reviews] == ["needs_work", "accepted"]
+    assert [c.level for c in run.candidates] == [Level.CLAIMED, Level.TEAM_ACCEPTED]
     calls = [c for c in backend.calls if c["author"] == "primary"]
     assert [c["session"] for c in calls] == [None, "session-primary"]
     assert "including n=0" in calls[-1]["prompt"]
+    # The reviewer's named gap reaches the worker whose result it was about, as an opinion.
+    assert "Supervisor review of your latest submission" in calls[-1]["prompt"]
+    assert "Explain n=0" in calls[-1]["prompt"] and "Explain n=0" not in calls[0]["prompt"]
+
+
+def test_rejected_candidate_keeps_that_level_and_is_never_the_accepted_result(store):
+    def supervision(backend, payload, context, kwargs):
+        for review in payload["solution_reviews"]:
+            if review["verdict"] == "needs_work":
+                review.update(verdict="rejected", original_problem_coverage="different")
+
+    backend = CampaignBackend(reject_first=True, supervision=supervision)
+    engine, created = setup(store, backend)
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED, run.last_error
+    campaign = run.native.solve_team.campaign
+    assert [r["verdict"] for r in campaign.candidate_reviews] == ["rejected", "accepted"]
+    assert [c.level for c in run.candidates] == [Level.REJECTED, Level.TEAM_ACCEPTED]
+    assert campaign.accepted_candidate_id == run.candidates[-1].id
+    assert backend.research_turns == 2
 
 
 @pytest.mark.parametrize("complete", [False, True])
@@ -235,6 +264,21 @@ def test_deadline_drains_current_attempt_then_reviews_without_relaunch(store, mo
     assert run.usage.measured_calls == 3
     assert backend.calls[1]["timeout"] == float("inf")
     assert backend.calls[-1]["timeout"] == created.config["solve"]["supervisor_timeout_seconds"]
+
+
+def test_worker_turn_limit_is_explicit_and_separate_from_the_supervisor_deadline(store):
+    backend = CampaignBackend()
+    config = Config()
+    # Seats are pinned from the agent's settings, including its own per-turn limit.
+    config.backend.native_turn_timeout_seconds = 7
+    config.solve.supervisor_timeout_seconds = 11
+    engine = Orchestrator(store, backend)
+    run = engine.drive(engine.create(
+        config, Problem(id="identity", title="Identity", statement=theorem()["statement"]),
+        workflow=Workflow.SOLVE).id)
+    assert run.state == State.COMPLETED, run.last_error
+    assert [(c["author"], c["timeout"]) for c in backend.calls] == [
+        ("supervisor", 11), ("primary", 7), ("supervisor", 11)]
 
 
 def test_supervisor_reviews_while_peer_keeps_exploring(store):
@@ -267,7 +311,8 @@ def test_missing_solution_review_pauses_without_certifying_claim(store):
     assert run.state == State.PAUSED
     assert "Review every complete" in run.last_error
     assert run.native.solve_team.campaign.accepted_candidate_id is None
-    assert not run.candidates[-1].reviews
+    assert not run.native.solve_team.campaign.candidate_reviews
+    assert run.candidates[-1].level == Level.CLAIMED
 
 
 def test_receipt_recovery_does_not_repeat_model_or_usage(store, monkeypatch):
@@ -291,12 +336,6 @@ def test_receipt_recovery_does_not_repeat_model_or_usage(store, monkeypatch):
     assert run.state == State.COMPLETED, run.last_error
     assert backend.research_turns == 1 and len(run.candidates) == 1
     assert run.usage.measured_calls == len(backend.calls) == 3
-
-
-def test_legacy_saved_runs_keep_allocation_protocol():
-    run = Run(id="run-000000000000", mode="codex", config={"solve": {"parallel_agents": 2}})
-    assert run.config["solve"]["coordination"] == "allocation"
-    assert Config().solve.coordination == "supervised"
 
 
 def test_proof_graph_reviews_retraction_and_dependency_invalidation(store):
@@ -382,6 +421,40 @@ def test_explicit_stop_still_cancels_without_launching_review(store):
     assert len(backend.calls) == 2
 
 
+def test_stop_keeps_the_worker_conversation_for_a_later_resume(store):
+    class Stoppable(CampaignBackend):
+        stopped = False
+
+        def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
+            if "Task: SOLVE global supervision" in prompt or self.stopped:
+                return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
+            self.stopped = True
+            self.calls.append({"author": "primary", "session": kwargs.get("session_id"), "prompt": prompt})
+            kwargs["on_session"]("session-primary")
+            atomic_write(workspace.parent / "stop.requested", "stop")
+            end = time.monotonic() + 5
+            while not kwargs["cancelled"]() and time.monotonic() < end:
+                time.sleep(0.01)
+            return BackendResult(BackendStatus.INTERRUPTED, invoked=True, session_id="session-primary",
+                                 error="Stop requested or total wall-time budget reached")
+
+    backend = Stoppable()
+    engine, created = setup(store, backend)
+    stopped = engine.drive(created.id)
+    assert stopped.state == State.CANCELLED and stopped.stop_reason == "Stopped by user"
+    assert stopped.last_error is None and not stopped.candidates
+    worker = stopped.native.solve_team.workers["primary"]
+    assert (worker.session_id, worker.state, worker.turns) == ("session-primary", "interrupted", 1)
+    assert not stopped.native.solve_team.active_attempts
+    resumed = engine.resume(created.id)
+    assert resumed.state == State.COMPLETED, resumed.last_error
+    # The cancelled turn is reviewed as an unsolved signal, then the same conversation goes on.
+    assert [c["session"] for c in backend.calls if c["author"] == "primary"] == [None, "session-primary"]
+    assert [s["status"] for s in resumed.native.solve_team.campaign.signals] == ["unsolved", "claimed_complete"]
+    assert resumed.usage.unknown_calls == 1 and resumed.iteration == len(backend.calls) == 5
+    assert resumed.native.solve_team.campaign.accepted_candidate_id == resumed.candidates[-1].id
+
+
 def test_objection_requires_explicit_resolution_then_invalidates_dependents(store):
     _, run = setup(store, CampaignBackend())
     board, workspace = SolveBoard(store, run.id), store.run_dir(run.id) / "workspace"
@@ -416,7 +489,7 @@ def test_mixed_slot_sessions_and_supervisor_use_pinned_routes(store, monkeypatch
                            self.settings.codex_identity, kwargs.get("session_id")))
             return scripted.invoke_native(prompt, directory, workspace, timeout, **kwargs)
 
-    monkeypatch.setattr("matharcs.solve.attempts.research_backend", lambda settings, root: Routed(settings))
+    monkeypatch.setattr("matharcs.runtime.orchestrator.research_backend", lambda settings, root: Routed(settings))
     config = Config(solve=SolveConfig(parallel_agents=2, agent_slots=[
         AgentSlot(id="primary-route", backend=BackendConfig(model="codex-model")),
         AgentSlot(id="api-route", backend=BackendConfig(mode="chat", model="api-model",
@@ -467,6 +540,131 @@ def test_full_budget_option_continues_after_supervisor_acceptance(store, monkeyp
     assert run.native.solve_team.campaign.accepted_candidate_id == run.candidates[-1].id
 
 
+def test_concluded_solve_without_an_accepted_proof_can_be_extended_in_the_same_session(store):
+    backend = CampaignBackend(complete=False)
+    engine, created = setup(store, backend, calls=4)
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED and run.native.solve_team.campaign.closed
+    assert [c["author"] for c in backend.calls] == ["supervisor", "primary", "supervisor", "supervisor"]
+    first = run.candidates[0]
+    # Without a new direction a completed task is left as it is.
+    assert engine.resume(run.id).iteration == 4 and len(backend.calls) == 4
+    config = Config.model_validate(run.config)
+    config.budget.max_iterations = 7
+    resumed = engine.resume(run.id, config=config, message="Investigate the boundary case first.")
+    assert resumed.state == State.COMPLETED and resumed.iteration == 7, resumed.last_error
+    review, research, closing = backend.calls[4:]
+    assert (review["author"], research["author"], closing["author"]) == ("supervisor", "primary", "supervisor")
+    assert "User direction: Investigate the boundary case first." in review["prompt"]
+    assert research["session"] == "session-primary"
+    assert "Additional user direction:\nInvestigate the boundary case first." in research["prompt"]
+    assert review["session"] == closing["session"] == "session-supervisor"
+    assert "Purpose: closing" in closing["prompt"]
+    # Everything saved before the extension is still there.
+    assert resumed.candidates[0] == first and len(resumed.candidates) == 2
+    assert len(resumed.native.solve_team.campaign.signals) == 2
+
+
+def test_accepted_solve_can_be_extended_with_a_new_direction_in_the_same_session(store):
+    backend = CampaignBackend()
+    engine, created = setup(store, backend)
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED and backend.research_turns == 1
+    first = run.candidates[0]
+    assert run.native.solve_team.campaign.accepted_candidate_id == first.id
+    before = len(backend.calls)
+    resumed = engine.resume(run.id, message="Investigate a generalization")
+    assert resumed.state == State.COMPLETED, resumed.last_error
+    research = [c for c in backend.calls if c["author"] == "primary"]
+    assert [c["session"] for c in research] == [None, "session-primary"]
+    assert "Additional user direction:\nInvestigate a generalization" in research[-1]["prompt"]
+    # The supervisor is told the earlier acceptance stands on record but does not end the work...
+    reviews = [c["prompt"] for c in backend.calls[before:] if c["author"] == "supervisor"]
+    assert "accepted before this direction was given" in reviews[0]
+    assert "User direction: Investigate a generalization" in reviews[0]
+    # ...until it accepts a result under the new direction: one plan, then the review that ends it.
+    assert len(reviews) == 2 and "Purpose: closing" not in reviews[-1]
+    # Nothing is rewritten: the first result keeps its level, the newer accepted one is selected.
+    campaign = resumed.native.solve_team.campaign
+    assert [(c.id == first.id, c.level) for c in resumed.candidates] == [
+        (True, Level.TEAM_ACCEPTED), (False, Level.TEAM_ACCEPTED)]
+    assert campaign.accepted_candidate_id == resumed.candidates[-1].id != first.id
+    assert campaign.reopened_reviews == 1 and len(campaign.candidate_reviews) == 2
+    assert resumed.stop_reason.startswith("Solve concluded: the supervisor accepted a complete proof")
+
+
+def test_work_cut_short_by_a_limit_continues_once_the_limit_is_raised(store):
+    backend = CampaignBackend(complete=False)
+    engine, created = setup(store, backend, calls=4)
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED and "partial results" in run.stop_reason
+    assert run.iteration == 4 and not run.native.solve_team.campaign.accepted_candidate_id
+    turns, calls = backend.research_turns, len(backend.calls)
+    # With the same limits there is no room: nothing is called and nothing changes.
+    assert engine.resume(run.id).updated_at == run.updated_at and len(backend.calls) == calls
+    raised = Config.model_validate(run.config)
+    raised.budget.max_iterations = 8
+    resumed = engine.resume(run.id, raised)
+    assert resumed.state == State.COMPLETED and resumed.iteration == 8
+    assert backend.research_turns > turns
+    # The same conversations continue; no direction was invented and no review is discounted.
+    sessions = {call["author"]: call["session"] for call in backend.calls[calls:]}
+    assert sessions == {"supervisor": "session-supervisor", "primary": "session-primary"}
+    assert resumed.native.steering is None and resumed.native.solve_team.campaign.reopened_reviews == 0
+    assert "partial results" in resumed.stop_reason
+
+
+def test_raising_a_limit_does_not_reopen_work_that_ended_with_an_accepted_result(store):
+    backend = CampaignBackend()
+    engine, created = setup(store, backend, calls=6)
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED and run.native.solve_team.campaign.accepted_candidate_id
+    calls = len(backend.calls)
+    raised = Config.model_validate(run.config)
+    raised.budget.max_iterations = 30
+    assert engine.resume(run.id, raised).updated_at == run.updated_at and len(backend.calls) == calls
+
+
+def test_extension_ends_when_the_supervisor_reviews_the_accepted_result_again(store):
+    """The supervisor may decide the direction is already met: a fresh review of the same exact version."""
+    def reconsider(backend, payload, context, kwargs):
+        if "accepted before this direction was given" in backend.calls[-1]["prompt"]:
+            earlier = context["candidate_reviews"][-1]
+            payload["groups"] = []
+            payload["solution_reviews"] = [{
+                key: earlier[key] for key in ("candidate_id", "candidate_sha256", "verdict",
+                                              "original_problem_coverage", "rationale", "checks",
+                                              "remaining_obligations")}]
+
+    backend = CampaignBackend(supervision=reconsider)
+    engine, created = setup(store, backend)
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED
+    resumed = engine.resume(run.id, message="Is the boundary case covered?")
+    assert resumed.state == State.COMPLETED, resumed.last_error
+    campaign = resumed.native.solve_team.campaign
+    # No new research was bought; the same version was reviewed twice, the second time on request.
+    assert backend.research_turns == 1 and len(resumed.candidates) == 1
+    assert [r["candidate_id"] for r in campaign.candidate_reviews] == [resumed.candidates[0].id] * 2
+    assert campaign.accepted_candidate_id == resumed.candidates[0].id
+
+
+def test_a_plan_without_a_fresh_review_cannot_close_reopened_work(store):
+    """An empty plan after a new direction is refused: the old acceptance alone ends nothing."""
+    def idle(backend, payload, context, kwargs):
+        if "accepted before this direction was given" in backend.calls[-1]["prompt"]:
+            payload["groups"] = []
+
+    backend = CampaignBackend(supervision=idle)
+    engine, created = setup(store, backend)
+    run = engine.drive(created.id)
+    resumed = engine.resume(run.id, message="Investigate a generalization")
+    assert resumed.state == State.PAUSED and "bounded capacity plan" in resumed.last_error
+    assert backend.research_turns == 1
+    # The record still says what was established before.
+    assert resumed.native.solve_team.campaign.accepted_candidate_id == resumed.candidates[0].id
+
+
 def test_supervisor_cannot_silently_skip_queued_theorems(store):
     def research(backend, author, workspace, kwargs, turn):
         atomic_write(workspace / "outbox" / "lemma.json", json_text({
@@ -503,10 +701,195 @@ def test_quota_failure_preserves_peer_checkpoint_without_account_fallback(store)
     engine, created = setup(store, backend, parallel=2)
     run = engine.drive(created.id)
     assert run.state == State.RATE_LIMITED, run.last_error
-    assert run.last_error == "Scripted quota exhausted"
-    assert len(run.candidates) == 1 and not run.candidates[-1].reviews
+    assert run.last_error == "Agent default: Scripted quota exhausted"
+    assert len(run.candidates) == 1 and run.candidates[-1].level == Level.CLAIMED
     assert len(run.native.history) == run.usage.measured_calls == 3
     assert not run.native.solve_team.active_attempts
+
+
+def test_each_worker_finds_its_earlier_answers_in_its_own_workspace(store):
+    def hesitate(backend, payload, context, kwargs):
+        if backend.research_turns <= 2:  # Send both workers back once.
+            for review in payload["solution_reviews"]:
+                review.update(verdict="needs_work", original_problem_coverage="partial",
+                              remaining_obligations=["Explain n=0"])
+                review["checks"][0]["status"] = "gap"
+
+    backend = CampaignBackend(agents=2, supervision=hesitate)
+    engine, created = setup(store, backend, parallel=2)
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED, run.last_error
+    research = [call for call in backend.calls if call["author"] != "supervisor"]
+    assert len({call["author"] for call in research}) == 2
+    saved = {}
+    for call in research:
+        task = re.search(r"(?m)^task_id: (.+)$", call["prompt"])[1]
+        saved.setdefault(call["workspace"], set()).add(task + ".md")
+    # The prompt points a returning worker at research-history/ in ITS workspace: exactly its
+    # own answers are there, and nobody else's.
+    for workspace, own in saved.items():
+        assert {path.name for path in (workspace / "research-history").iterdir()} == own
+    later = [call for call in research if call["session"]]
+    assert later and all("research-history/" in call["prompt"] for call in later)
+
+
+def test_a_paused_team_is_named_after_its_real_cause_not_the_first_peer_to_return(store):
+    """One worker is cut short, then its peer hits the quota: state and reason must agree."""
+    barrier = threading.Barrier(2)
+
+    class Mixed(CampaignBackend):
+        def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
+            if "global supervision" in prompt:
+                return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
+            barrier.wait(timeout=5)
+            usage = {"input_tokens": 1, "output_tokens": 1}
+            if workspace.name == "workspace":
+                return BackendResult(BackendStatus.INTERRUPTED, invoked=True, usage=usage,
+                                     error="Scripted turn cut short")
+            deadline = time.monotonic() + 5
+            while not kwargs["cancelled"]() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return BackendResult(BackendStatus.RATE_LIMITED, invoked=True, usage=usage,
+                                 error="Scripted quota exhausted")
+
+    engine, created = setup(store, Mixed(agents=2), parallel=2)
+    run = engine.drive(created.id)
+    assert (run.state, run.last_error, run.stop_reason) == (
+        State.RATE_LIMITED, "Agent default (seat default-2): Scripted quota exhausted",
+        "Agent default (seat default-2): Scripted quota exhausted")
+    assert [entry["status"] for entry in run.native.history] == ["COMPLETED", "INTERRUPTED", "RATE_LIMITED"]
+
+
+class Overrunning(CampaignBackend):
+    """A supervisor whose first ``overruns`` turns end at their deadline without a checkpoint."""
+
+    overruns = 1
+
+    def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
+        if "Task: SOLVE global supervision" in prompt and self.overruns:
+            self.overruns -= 1
+            self.calls.append({"author": "supervisor", "session": kwargs.get("session_id"), "prompt": prompt,
+                               "directory": directory, "workspace": workspace, "timeout": timeout})
+            kwargs["on_session"]("session-supervisor")
+            time.sleep(timeout + 0.02)
+            return BackendResult(BackendStatus.INTERRUPTED, invoked=True, session_id="session-supervisor",
+                                 error="Native turn time budget reached; resume the same session")
+        return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
+
+
+def overrun_setup(store, backend):
+    config = Config()
+    config.solve.supervisor_timeout_seconds = 0.05
+    config.budget.max_iterations, config.budget.max_wall_time_minutes = 20, 3
+    engine = Orchestrator(store, backend)
+    return engine, engine.create(config, Problem(id="identity", title="Identity", statement=theorem()["statement"]),
+                                 workflow=Workflow.SOLVE)
+
+
+def test_a_supervisor_that_reaches_its_deadline_is_asked_once_more_in_the_same_conversation(store):
+    """Its conversation holds the work it did; one missed deadline must not stall the team."""
+    backend = Overrunning()
+    engine, created = overrun_setup(store, backend)
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED, run.last_error
+    supervision = [entry for entry in run.native.history if entry["role"] == "supervision"]
+    assert [entry["status"] for entry in supervision][:2] == ["INTERRUPTED", "COMPLETED"]
+    assert supervision[0]["overran_deadline"] is True and "overran_deadline" not in supervision[1]
+    first, second = [call for call in backend.calls if call["author"] == "supervisor"][:2]
+    assert "reached its deadline" not in first["prompt"]
+    assert "reached its deadline before it returned a checkpoint" in second["prompt"]
+    assert second["session"] == "session-supervisor"  # the same conversation, not a fresh one
+    assert run.native.solve_team.campaign.supervision_overruns == 0
+    assert run.iteration == len(backend.calls)  # the missed turn is still a charged call
+
+
+def test_a_second_missed_deadline_in_a_row_pauses_the_run_until_the_user_resumes(store):
+    backend = Overrunning()
+    backend.overruns = 2
+    engine, created = overrun_setup(store, backend)
+    run = engine.drive(created.id)
+    reason = "Agent default: Native turn time budget reached; resume the same session"
+    assert (run.state, run.stop_reason, run.last_error) == (State.PAUSED, reason, reason)
+    assert [call["author"] for call in backend.calls] == ["supervisor", "supervisor"]
+    assert run.native.solve_team.campaign.supervision_overruns == 2
+    resumed = engine.resume(run.id)
+    assert resumed.state == State.COMPLETED, resumed.last_error
+    assert "reached its deadline" in backend.calls[2]["prompt"]
+    assert resumed.native.solve_team.campaign.supervision_overruns == 0
+
+
+def test_a_stop_during_supervision_is_not_mistaken_for_a_missed_deadline(store):
+    class Stopped(CampaignBackend):
+        def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
+            if "Task: SOLVE global supervision" in prompt:
+                (directory.parents[2] / "stop.requested").touch()
+                time.sleep(timeout + 0.02)
+                return BackendResult(BackendStatus.INTERRUPTED, invoked=True,
+                                     error="Stop requested or total wall-time budget reached")
+            return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
+
+    backend = Stopped()
+    engine, created = overrun_setup(store, backend)
+    run = engine.drive(created.id)
+    assert run.state == State.CANCELLED and run.stop_reason == "Stopped by user"
+    assert run.native.solve_team.campaign.supervision_overruns == 0
+    assert "overran_deadline" not in run.native.history[0]
+
+
+def test_a_refusal_names_every_agent_that_reported_it_in_one_sentence(store):
+    """Two seats refused in the same breath: the reason is said once and names both."""
+    barrier = threading.Barrier(2)
+
+    class Refused(CampaignBackend):
+        def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
+            if "global supervision" in prompt:
+                return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
+            barrier.wait(timeout=5)
+            return BackendResult(BackendStatus.FAILED, invoked=True,
+                                 error="This account cannot be used here. (restricted, HTTP 400)")
+
+    engine, created = setup(store, Refused(agents=2), parallel=2)
+    run = engine.drive(created.id)
+    reason = "Agents default, default (seat default-2): This account cannot be used here. (restricted, HTTP 400)"
+    assert (run.state, run.stop_reason, run.last_error) == (State.PAUSED, reason, reason)
+    # Said once in the record, under the heading for a stop rather than as an outcome.
+    record = (store.run_dir(run.id) / "report.md").read_text()
+    assert record.count("This account cannot be used here.") == 1
+    assert f"**Why it stopped.** {reason}" in record and "**Outcome.**" not in record
+
+
+def test_a_stop_is_not_an_error_but_a_provider_failure_beside_it_stays_visible(store):
+    barrier = threading.Barrier(2)
+
+    class Failing(CampaignBackend):
+        fail = True
+
+        def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
+            if "global supervision" in prompt:
+                return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
+            barrier.wait(timeout=5)
+            usage = {"input_tokens": 1, "output_tokens": 1}
+            if workspace.name == "workspace":
+                engine._stop_file(created).write_text("Explicit user stop")
+                if self.fail:
+                    return BackendResult(BackendStatus.FAILED, invoked=True, usage=usage,
+                                         error="Scripted authentication failure")
+            deadline = time.monotonic() + 5
+            while not kwargs["cancelled"]() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return BackendResult(BackendStatus.INTERRUPTED, invoked=True, usage=usage, error="Interrupted")
+
+    backend = Failing(agents=2)
+    engine, created = setup(store, backend, parallel=2)
+    run = engine.drive(created.id)
+    assert (run.state, run.stop_reason) == (State.CANCELLED, "Stopped by user")
+    assert run.last_error == "Agent default: Scripted authentication failure"
+    # Without a provider failure, turns cut short by the stop itself leave no error behind.
+    barrier, backend = threading.Barrier(2), Failing(agents=2)
+    backend.fail = False
+    engine, created = setup(store, backend, parallel=2)
+    run = engine.drive(created.id)
+    assert (run.state, run.stop_reason, run.last_error) == (State.CANCELLED, "Stopped by user", None)
 
 
 def test_pending_responses_retrieved_once_and_research_not_resubmitted(store):
@@ -526,10 +909,8 @@ def test_pending_responses_retrieved_once_and_research_not_resubmitted(store):
             return self.final_result
 
     backend = Pending()
-    engine, created = setup(store, backend)
-    created.mode = "chat"
-    created.config["backend"]["mode"] = "chat"
-    store.save(created, "test_responses_transport")
+    engine, created = setup(store, backend, mode="chat")
+    assert created.mode == "chat" and created.config["solve"]["agent_slots"][0]["backend"]["mode"] == "chat"
     run = engine.drive(created.id)
     assert run.state == State.PAUSED and run.iteration == 1
     assert len(run.native.solve_team.active_attempts) == 1 and not run.candidates
@@ -559,10 +940,7 @@ def test_resume_resolves_legacy_unsubmitted_call_without_charging_or_repausing(s
                                  error="Recovered a connection failure before request submission")
 
     backend = Unsubmitted()
-    engine, created = setup(store, backend)
-    created.mode = "chat"
-    created.config["backend"]["mode"] = "chat"
-    store.save(created, "test_legacy_connection_failure")
+    engine, created = setup(store, backend, mode="chat")
     run = engine.drive(created.id)
     assert run.state == State.PAUSED and len(run.native.solve_team.active_attempts) == 1
     resumed = engine.resume(run.id)

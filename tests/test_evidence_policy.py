@@ -1,27 +1,25 @@
-"""Negative controls: URLs, agreeable reviews and compiler claims are insufficient."""
+"""Negative controls: URLs, search claims and agreeable source labels are insufficient."""
 
 import json
 
 import pytest
 
 from matharcs.config import Config
+from matharcs.find.literature import collect_sources, snapshot
+from matharcs.find.policy import assess_problem, normalized
 from matharcs.models import (
-    Candidate,
     CandidateInput,
     Citation,
+    Level,
     LiteratureSearch,
     PriorResultComparison,
     Problem,
-    ProofCheck,
-    Review,
+    Workflow,
     digest,
     now,
 )
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.tooling.sources import WebTools
-from matharcs.verify.auditor import audit
-from matharcs.verify.literature import collect_sources, snapshot
-from matharcs.verify.policy import assess_problem, normalized
 
 
 def citations():
@@ -51,27 +49,6 @@ def problem():
                    ))
 
 
-def candidate(**kwargs):
-    return Candidate(id="candidate-test", sha256=digest("Claim\nProof"), claim="Claim", proof="Proof",
-                     source_iteration=0, **kwargs)
-
-
-def review(**kwargs):
-    return Review.model_validate({
-        "verdict": "NO_ISSUES_FOUND", "truth_assessment": "The precise claim holds.",
-        "proof_assessment": "Base case and induction step checked.",
-        "checks": [{"id": "induction", "claim": "Claim", "method": "DERIVATION", "result": "SUPPORTED",
-                    "reasoning": "At n=0 the sum is 0; S(n+1)=n²+2n+1=(n+1)²."}],
-        "proof_steps": [{"id": "conclusion", "statement": "Claim", "kind": "CONCLUSION", "check_ids": ["induction"]}],
-        "statement_alignment": [{"facet": facet, "original": "Claim" if facet == "CONCLUSION" else "The stated induction identity for n≥0.",
-                                 "candidate": "Claim" if facet == "CONCLUSION" else "The same induction identity for n≥0.", "assessment": "MATCHED",
-                                 "reasoning": "The induction includes 0 and every successor without extra hypotheses.",
-                                 "check_ids": ["induction"]}
-                                for facet in ("DEFINITIONS", "ASSUMPTIONS", "QUANTIFIERS", "DOMAIN", "BOUNDARY_CASES", "CONCLUSION")],
-        **kwargs,
-    })
-
-
 def comparison(citation):
     return PriorResultComparison(
         id="prior-even", source_url=citation.url, locator=citation.locator,
@@ -79,6 +56,11 @@ def comparison(citation):
         prior_conclusion="P(n) holds for even n", candidate_conclusion="P(n) holds for every n",
         relation="DIFFERENT", reasoning="The cited theorem says nothing about odd n; its domain is strictly narrower.",
     )
+
+
+def find_run(store, config=None):
+    """Sources are retrieved for the shortlist of a Find task."""
+    return Orchestrator(store).create(config or Config(), workflow=Workflow.FIND)
 
 
 def test_one_checked_primary_source_can_support_a_limited_open_assessment():
@@ -152,7 +134,7 @@ def test_primary_source_redirect_and_fragment_do_not_erase_verified_evidence():
     assert assess_problem(p, observed).status == "UNKNOWN"  # A different version was not retrieved.
 
 
-@pytest.mark.parametrize("change", ["metadata", "quote", "old", "future", "no_search", "gap"])
+@pytest.mark.parametrize("change", ["metadata", "quote", "old", "future", "no_search", "old_search", "gap"])
 def test_open_status_requires_current_traceable_content_and_search(change):
     p, observed = problem(), records()
     if change == "metadata":
@@ -165,6 +147,8 @@ def test_open_status_requires_current_traceable_content_and_search(change):
             r["retrieved_at"] = "2000-01-01T00:00:00+00:00" if change == "old" else "2999-01-01T00:00:00+00:00"
     elif change == "no_search":
         observed = observed[:-1]
+    elif change == "old_search":
+        observed[-1]["retrieved_at"] = "2000-01-01T00:00:00+00:00"
     else:
         p.literature_search.unresolved = ["Potential solution full text unavailable"]
     checked = assess_problem(p, observed)
@@ -209,10 +193,14 @@ def test_source_receipt_is_generated_from_actual_text(tmp_path, monkeypatch):
     assert (tmp_path / record["artifact"]).is_file()
 
 
-def test_disabled_fetch_is_an_explicit_gap_and_never_uses_agent_receipt(store, monkeypatch):
+@pytest.mark.parametrize("setting", ["agent_network", "find_fetch_sources"])
+def test_disabled_fetch_is_an_explicit_gap_and_never_uses_agent_receipt(store, monkeypatch, setting):
     config = Config()
-    config.backend.native_network_access = False
-    run = Orchestrator(store).create(config, problem())
+    if setting == "agent_network":
+        config.backend.native_network_access = False
+    else:
+        config.find.fetch_sources = False
+    run = find_run(store, config)
     monkeypatch.setattr(WebTools, "download", lambda *a, **kw: pytest.fail("network must be disabled"))
     collect_sources(store, run, citations())
     assert len(run.observations) == 1
@@ -220,141 +208,49 @@ def test_disabled_fetch_is_an_explicit_gap_and_never_uses_agent_receipt(store, m
     assert "disabled" in run.observations[0]["result"]["reason"]
 
 
-def test_forged_positive_review_is_inconclusive():
-    result = audit(candidate(), Review(verdict="NO_ISSUES_FOUND", truth_assessment="", proof_assessment=""), [])
-    assert result.level == "CANDIDATE"
-    assert result.reviews[-1].verdict == "INCONCLUSIVE"
-    assert result.reviews[-1].reported_verdict == "NO_ISSUES_FOUND"
+def test_source_count_limit_of_find_is_an_explicit_gap(store, monkeypatch):
+    config = Config()
+    config.find.max_sources = 1
+    run = find_run(store, config)
+    calls = []
+
+    def download(self, url, **kwargs):
+        calls.append(url)
+        return b"<main>For every n, P(n)? Question 1 remains open.</main>", url, "text/html"
+
+    monkeypatch.setattr(WebTools, "download", download)
+    later = Citation(url="https://example.org/later", role="PRIOR_RESULT", locator="Theorem 1",
+                     excerpt="A later theorem.", explanation="Possibly related.")
+    collect_sources(store, run, [*citations(), later])
+    assert calls == ["https://example.org/problem"]
+    results = {o["result"]["requested_url"]: o["result"] for o in run.observations}
+    assert results["https://example.org/problem"]["status"] == "OK"
+    assert results["https://example.org/later"]["status"] == "UNAVAILABLE"
+    assert "count limit" in results["https://example.org/later"]["reason"]
 
 
-@pytest.mark.parametrize("method", ["FINITE_TEST", "REFERENCE", "FORMAL"])
-def test_tests_citations_and_self_reported_lean_do_not_prove_a_claim(method):
-    proposed = review()
-    proposed.checks[0].method = method
-    proposed.formal_receipt = {"status": "KERNEL_REPLAYED"}  # Untrusted model input is overwritten.
-    result = audit(candidate(), proposed, [])
-    assert result.reviews[-1].verdict == "INCONCLUSIVE"
-    assert result.reviews[-1].formal_receipt is None
-
-
-def test_unresolved_critical_step_blocks_approval():
-    proposed = review()
-    proposed.checks[0].result = "UNRESOLVED"
-    assert audit(candidate(), proposed, []).reviews[-1].verdict == "INCONCLUSIVE"
-
-
-def test_contradiction_overrides_agreeable_verdict():
-    proposed = review()
-    proposed.checks[0].result = "CONTRADICTED"
-    assert audit(candidate(), proposed, []).level == "REJECTED"
-
-
-def test_correct_partial_result_does_not_become_full_solution():
-    result = audit(candidate(scope="PARTIAL", remaining_obligations=["All remaining prime classes"]),
-                   review(original_problem_coverage="FULL", coverage_explanation="Claims full coverage"), [])
-    accepted = result.reviews[-1]
-    assert result.level == "SELF_CHECKED"
-    assert accepted.original_problem_coverage == "PARTIAL"
-    assert accepted.remaining_obligations == ["All remaining prime classes"]
-    assert accepted.validation_notes
-
-
-def test_review_mathematical_obligation_prevents_full_coverage_of_complete_candidate():
-    proposed = review(original_problem_coverage="FULL", coverage_explanation="All parameter ranges compared.",
-                      remaining_obligations=["The endpoint x = 0 still needs a proof."])
-    accepted = audit(candidate(scope="COMPLETE"), proposed, [], original_statement="Claim").reviews[-1]
-    assert accepted.original_problem_coverage == "PARTIAL"
-    assert accepted.remaining_obligations == proposed.remaining_obligations
-    assert "Full coverage conflicts" in accepted.validation_notes[-1]
-
-
-@pytest.mark.parametrize("formal_is_essential,expected_coverage", [(False, "FULL"), (True, "UNKNOWN")])
-def test_separate_formal_and_literature_limits_do_not_invent_missing_mathematical_cases(
-    formal_is_essential, expected_coverage,
-):
-    proposed = review(
-        original_problem_coverage="FULL", coverage_explanation="Both quantifier ranges and endpoints match.",
-        remaining_obligations=[], novelty="UNKNOWN",
-        novelty_notes="A possible prior solution is unavailable.",
-        proof_assessment="The derivation was checked. No external expert certification is recorded.",
-        literature_search=LiteratureSearch(unresolved=["A possible prior solution is unavailable."]),
-    )
-    proposed.checks.append(ProofCheck(
-        claim="Independent formal execution", method="FORMAL", result="UNRESOLVED",
-        reasoning="The controller compilation receipt is pending.", blocking=formal_is_essential,
-    ))
-    accepted = audit(candidate(scope="COMPLETE"), proposed, [], original_statement="Claim").reviews[-1]
-    assert accepted.original_problem_coverage == expected_coverage
-    assert accepted.remaining_obligations == []
-    assert accepted.novelty == "UNKNOWN"
-    assert accepted.literature_search.unresolved == proposed.literature_search.unresolved
-    assert accepted.checks[-1].result == "UNRESOLVED"
-    if formal_is_essential:
-        assert accepted.verdict == "INCONCLUSIVE"
-    else:
-        assert accepted.verdict == "NO_ISSUES_FOUND"
-    assert "No external expert certification" in accepted.proof_assessment
-
-
-def test_different_problem_finding_is_not_overwritten_by_solver_partial_label():
-    accepted = audit(candidate(scope="PARTIAL"), review(original_problem_coverage="DIFFERENT"), []).reviews[-1]
-    assert accepted.original_problem_coverage == "DIFFERENT"
-
-
-def test_full_coverage_requires_explicit_statement_comparison():
-    result = audit(candidate(scope="COMPLETE"), review(original_problem_coverage="FULL"), [])
-    assert result.reviews[-1].original_problem_coverage == "UNKNOWN"
-
-
-def test_one_unrelated_url_does_not_establish_novelty():
-    proposed = review(novelty="POTENTIALLY_NEW", novelty_references=[{"url": "https://example.org/unrelated"}])
-    result = audit(candidate(), proposed, [{"phase": "VERIFY", "tool": "native_source",
-                                           "result": {"status": "OK", "url": "https://example.org/unrelated"}}])
-    assert result.reviews[-1].novelty == "UNKNOWN"
-    assert result.reviews[-1].evidence_assessment.reasons
-
-
-def test_checked_equivalent_prior_result_overrides_claimed_novelty():
-    prior = Citation(url="https://example.org/prior", role="PRIOR_RESULT", locator="Theorem 1",
-                     excerpt="The same theorem.", explanation="All assumptions and conclusions agree.",
-                     relation="EQUIVALENT")
-    proposed = review(novelty="POTENTIALLY_NEW", citations=[prior])
-    result = audit(candidate(), proposed, [{"phase": "VERIFY", "result": r} for r in records([prior])])
-    assert result.reviews[-1].novelty == "KNOWN"
-
-
-def test_matching_published_conjectures_are_not_classified_as_existing_proofs():
-    original = [c.model_copy(update={"relation": "EQUIVALENT"}) for c in citations()]
+def test_matching_published_conjectures_are_not_classified_as_existing_solutions():
+    p = problem()
     prior = Citation(url="https://example.org/prior", role="PRIOR_RESULT", locator="Theorem 2",
                      excerpt="Result for even n.", explanation="Only the even case is proved.",
                      relation="DIFFERENT")
-    cites = [*original, prior]
-    proposed = review(novelty="POTENTIALLY_NEW", citations=cites,
-                      literature_search=problem().literature_search)
-    proposed.literature_search.comparisons = [comparison(prior)]
-    observed = [{"phase": "VERIFY", "result": r} for r in records(cites)]
-    accepted = audit(candidate(), proposed, observed).reviews[-1]
-    assert accepted.novelty == "POTENTIALLY_NEW"
-    assert accepted.evidence_assessment.supported
-    assert len(accepted.evidence_assessment.checked_citations) == 3
-
-
-def test_novelty_requires_comparisons_with_checked_prior_results_and_recent_search():
-    prior = Citation(url="https://example.org/prior", role="PRIOR_RESULT", locator="Theorem 2",
-                     excerpt="Result for even n.", explanation="Candidate also covers odd n, beyond this result.",
-                     relation="DIFFERENT")
-    proposed = review(novelty="POTENTIALLY_NEW", citations=[prior], literature_search=problem().literature_search)
-    proposed.literature_search.comparisons = [comparison(prior)]
-    observed = records([prior])
-    accepted = audit(candidate(), proposed, [{"phase": "VERIFY", "result": r} for r in observed]).reviews[-1]
-    assert accepted.novelty == "POTENTIALLY_NEW"
-    observed[-1]["retrieved_at"] = "2000-01-01T00:00:00+00:00"
-    accepted = audit(candidate(), proposed, [{"phase": "VERIFY", "result": r} for r in observed]).reviews[-1]
-    assert accepted.novelty == "UNKNOWN"
+    # The published question is the same question; that is not a published answer to it.
+    p.citations = [*(c.model_copy(update={"relation": "EQUIVALENT"}) for c in citations()), prior]
+    p.literature_search.comparisons = [comparison(prior)]
+    checked = assess_problem(p, records(p.citations))
+    assert checked.status == "OPEN"
+    assert checked.evidence_assessment.supported
+    assert len(checked.evidence_assessment.checked_citations) == 3
+    assert [c["supported"] for c in checked.evidence_assessment.comparisons] == [True]
+    # The same comparison without its checked theorem is an open obligation, not support.
+    p.citations.pop()
+    unchecked = assess_problem(p, records(p.citations))
+    assert unchecked.status == "UNKNOWN"
+    assert any("comparison prior-even" in reason for reason in unchecked.evidence_assessment.reasons)
 
 
 def test_source_receipt_recovery_checks_the_archived_bytes(store, monkeypatch):
-    run = Orchestrator(store).create(Config(), problem())
+    run = find_run(store)
     run.task_id = "task-recovery"
     calls = []
 
@@ -373,7 +269,7 @@ def test_source_receipt_recovery_checks_the_archived_bytes(store, monkeypatch):
 
 
 def test_failed_refetch_does_not_leave_a_tampered_snapshot_accepted(store, monkeypatch):
-    run = Orchestrator(store).create(Config(), problem())
+    run = find_run(store)
     run.task_id = "task-corrupt-cache"
     monkeypatch.setattr(WebTools, "download", lambda *a, **kw: (
         b"For every n, P(n)? Question 1 remains open.", "https://example.org/problem", "text/plain"))
@@ -393,7 +289,7 @@ def test_failed_refetch_does_not_leave_a_tampered_snapshot_accepted(store, monke
 def test_pdf_extraction_failure_keeps_the_source_hash_and_diagnostic_path(tmp_path, monkeypatch):
     web = WebTools(tmp_path, Config().tools)
     monkeypatch.setattr(web, "download", lambda *a, **kw: (b"%PDF-fixture", "https://example.org/p.pdf", "application/pdf"))
-    monkeypatch.setattr("matharcs.verify.literature.python_exec", lambda *a: {"status": "TIMEOUT", "stdout": ""})
+    monkeypatch.setattr("matharcs.find.literature.python_exec", lambda *a: {"status": "TIMEOUT", "stdout": ""})
     result = snapshot(web, "https://example.org/p.pdf", ["Theorem"], tmp_path)
     assert result["status"] == "UNAVAILABLE"
     assert result["sha256"] == digest("%PDF-fixture")
@@ -401,24 +297,18 @@ def test_pdf_extraction_failure_keeps_the_source_hash_and_diagnostic_path(tmp_pa
     assert result["parser_artifact"] and "TIMEOUT" in result["reason"]
 
 
-def test_old_records_remain_loadable_and_unassessed():
-    old = candidate().model_dump(exclude={"scope", "remaining_obligations"})
-    old["level"] = "SELF_CHECKED"
-    old["reviews"] = [{"verdict": "NO_ISSUES_FOUND", "truth_assessment": "Old", "proof_assessment": "Old"}]
-    restored = Candidate.model_validate(old)
-    assert restored.level == "SELF_CHECKED"
-    assert restored.scope == "UNKNOWN"
-    assert restored.reviews[0].evidence_assessment.policy_version is None
-
-
 def test_scope_is_immutable_and_new_evidence_is_saved_in_projection(store):
     engine = Orchestrator(store)
-    run = engine.create(Config(), problem(), candidate=CandidateInput(claim="Claim", proof="Proof", scope="PARTIAL"))
-    path = engine.candidates.path(run, run.candidates[-1])
+    run = engine.create(Config(), problem(), workflow=Workflow.SOLVE)
+    saved = engine.candidates.add(run, CandidateInput(claim="Claim", proof="Proof", scope="PARTIAL"))
+    path = engine.candidates.path(run, saved)
     original = path.read_text()
-    checked = engine.candidates.review(run, review())
-    assert path.read_text() == original
-    assert checked.reviews[-1].original_problem_coverage == "PARTIAL"
+    # A later opinion about this version lives in the checkpoint, never in the submitted file.
+    saved.level = Level.REJECTED
+    store.save(run, "candidate_reviewed")
+    assert engine.candidates.check(run) is saved
+    assert path.read_text() == original and json.loads(original)["scope"] == "PARTIAL"
+    assert store.load(run.id).candidates[-1].level == Level.REJECTED
     changed = json.loads(original)
     changed["scope"] = "COMPLETE"
     path.write_text(json.dumps(changed))

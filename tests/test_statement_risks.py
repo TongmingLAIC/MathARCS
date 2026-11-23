@@ -2,9 +2,13 @@
 
 import pytest
 
+from matharcs.config import Config
 from matharcs.find.discovery import problem_fingerprint
 from matharcs.find.risks import assess_statement, present_problem
-from matharcs.models import Problem, StatementRisk
+from matharcs.models import Phase, Problem, StatementRisk, Workflow
+from matharcs.runtime.orchestrator import Orchestrator
+from matharcs.runtime.prompts import build_native_prompt
+from matharcs.runtime.workflows import GUIDANCE
 
 
 def problem():
@@ -65,10 +69,13 @@ def test_checked_redirect_endpoints_can_match_the_original_source(verified):
     assert assess_statement(item)["original_excerpt_receipts"] == int(verified)
 
 
-def test_both_find_protocols_request_statement_risks():
-    from matharcs.models import Phase
-    from matharcs.verify.guidance import GUIDANCE
-
+@pytest.mark.parametrize("mode", ["codex", "chat"])
+def test_find_prompts_of_both_transports_request_statement_risks(store, mode):
+    config = Config()
+    config.backend.mode = mode
+    run = Orchestrator(store).create(config, workflow=Workflow.FIND)
+    prompt = build_native_prompt(run, 120)
+    assert GUIDANCE[Phase.FIND] in prompt
     for field in ("source_statement", "scope_relation", "scope_description", "prior_work_summary", "statement_risks"):
         assert field in GUIDANCE[Phase.FIND]
 

@@ -70,8 +70,10 @@ class SolutionReview(Model):
     candidate_id: str
     candidate_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     verdict: Literal["accepted", "rejected", "needs_work"] = Field(
-        description="accepted means a complete solution of the ORIGINAL problem. Use needs_work "
-        "for a sound partial or conditional result; use board reviews to accept its limited lemmas."
+        description="accepted means a complete result for the ORIGINAL problem: in Solve a full "
+        "proof, in Formalize a kernel-checked Lean statement that faithfully expresses it. Use "
+        "needs_work for a sound partial, conditional or narrower result; use board reviews to "
+        "accept its limited lemmas."
     )
     original_problem_coverage: Literal["full", "partial", "different", "uncertain"]
     rationale: str = Field(min_length=1, max_length=20000)
@@ -111,9 +113,10 @@ def parse_supervision(text, run, attempt, config):
         raise ValueError("Supervision IDs do not match the current turn")
     if len({g.id for g in value.groups}) != len(value.groups):
         raise ValueError("Group IDs must be unique")
-    if (len(value.groups) > config.solve.group_limit
-            or sum(g.agents for g in value.groups) > (config.solve.parallel_agents or 1)):
-        raise ValueError("Supervision exceeds the configured researcher/group limits")
+    team = config.team(run.workflow)
+    if (len(value.groups) > team.group_limit
+            or sum(g.agents for g in value.groups) > (team.parallel_agents or 1)):
+        raise ValueError("Supervision exceeds the configured seat/group limits")
     for field, key in ((value.board_reviews, "key"), (value.solution_reviews, "candidate_id")):
         if len({getattr(item, key) for item in field}) != len(field):
             raise ValueError("A supervision turn cannot contain conflicting duplicate reviews")

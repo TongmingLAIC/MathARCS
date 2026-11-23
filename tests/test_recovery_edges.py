@@ -1,16 +1,48 @@
-import json
+import pytest
+from agents import STATEMENT, AssistantBackend, TeamBackend
 
-from conftest import response
-
-from matharcs.models import Phase, State
-from matharcs.providers.demo import DemoBackend, demo_problem
+from matharcs.models import Phase, Problem, State, Workflow
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.tooling.sources import WebTools
 
+FOUND = {"id": "p1", "title": "A problem", "statement": "Prove X.", "status": "UNKNOWN"}
+OUTCOME = {
+    Workflow.SOLVE: "Solve concluded: the supervisor accepted a complete proof (a team review, "
+                    "not a formal verification)",
+    Workflow.FIND: "Discovery complete; choose a problem from the shortlist to solve",
+    Workflow.ORGANIZE: "Manuscript organized; the evidence level of each result is unchanged",
+}
 
-def test_crash_during_report_generation_resumes_without_model_call(store, config, monkeypatch):
-    engine = Orchestrator(store, DemoBackend())
-    run = engine.create(config, demo_problem(), mode="demo")
+
+def identity():
+    return Problem(id="identity", title="Identity", statement=STATEMENT)
+
+
+@pytest.mark.parametrize("workflow", list(OUTCOME))
+def test_crash_during_report_generation_resumes_without_model_call(store, config, monkeypatch, workflow):
+    if workflow == Workflow.SOLVE:
+        backend = TeamBackend()
+        engine = Orchestrator(store, backend)
+        run = engine.create(config, identity(), workflow=workflow)
+    elif workflow == Workflow.FIND:
+        config.find.fetch_sources = False
+        backend = AssistantBackend(
+            {"kind": "selection", "summary": "One candidate.", "problem": FOUND, "shortlist": [FOUND]})
+        engine = Orchestrator(store, backend)
+        run = engine.create(config, workflow=workflow)
+    else:
+        from matharcs.organize import pdf
+
+        def no_renderer(*args, **kwargs):
+            raise pdf.PDFRenderError("PDF rendering is outside this fixture.")
+
+        monkeypatch.setattr(pdf, "render_pdf", no_renderer)
+        solver = Orchestrator(store, TeamBackend())
+        source = solver.drive(solver.create(config, identity(), workflow=Workflow.SOLVE).id)
+        backend = AssistantBackend({"kind": "organization", "summary": "Written.",
+                                    "report_markdowns": {"zh": "# 恒等式\n\n正文。", "en": "# An identity\n\nBody."}})
+        engine = Orchestrator(store, backend)
+        run = engine.organize(config, source.id)
     original = store.save
     interrupted = []
 
@@ -24,19 +56,23 @@ def test_crash_during_report_generation_resumes_without_model_call(store, config
     run = engine.drive(run.id)
     assert run.state == State.PAUSED
     assert run.phase == Phase.REPORT
-    rounds = run.iteration
+    rounds, calls = run.iteration, len(backend.calls)
+    assert rounds == calls == (3 if workflow == Workflow.SOLVE else 1)
     resumed = engine.resume(run.id)
     assert resumed.state == State.COMPLETED
-    assert resumed.iteration == rounds
-
-
-def test_reasoning_summary_survives_without_explicit_memory(waiting):
-    engine, run = waiting
-    run = engine.submit(
-        run.id, response(run, action="SELECT_PROBLEM", problem=run.problem.model_dump(mode="json"))
-    )
-    run = engine.submit(run.id, response(run, summary="Use induction; the n=0 boundary matters."))
-    assert any("n=0 boundary" in item.content for item in run.memory)
+    assert resumed.iteration == rounds and len(backend.calls) == calls
+    # The outcome was fixed when the work ended; the interruption notice does not replace it.
+    assert resumed.stop_reason == OUTCOME[workflow]
+    root = store.run_dir(run.id)
+    assert (root / "report.md").is_file()
+    if workflow == Workflow.SOLVE:
+        assert resumed.native.solve_team.campaign.accepted_candidate_id == resumed.candidates[-1].id
+    elif workflow == Workflow.FIND:
+        assert [item.id for item in resumed.shortlist] == ["p1"]
+    else:
+        # The export that was cut short is what the resume completes.
+        assert (root / "organized/report.zh.md").is_file() and (root / "organized/report.en.md").is_file()
+        assert "An identity" in resumed.organization_report.translations["en"].markdown
 
 
 def test_arxiv_api_uses_documented_endpoint_and_retains_evidence(tmp_path, monkeypatch):
@@ -58,35 +94,3 @@ def test_arxiv_api_uses_documented_endpoint_and_retains_evidence(tmp_path, monke
     assert result["results"][0]["artifact"]
     assert result["results"][0]["sha256"]
     assert (tmp_path / result["artifact"]).exists()
-
-
-def test_manual_example_has_valid_nested_tool_json():
-    from pathlib import Path
-
-    data = json.loads(
-        (Path(__file__).parents[1] / "examples/chat_response.template.json").read_text()
-    )
-    code = json.loads(data["tools"][0]["arguments_json"])["code"]
-    compile(code, "example", "exec")
-
-
-def test_legacy_inconclusive_review_continues_research(store, config):
-    engine = Orchestrator(store)
-    run = engine.drive(
-        engine.create(config, demo_problem(), proof="A proof with a missing step").id
-    )
-    run = engine.submit(
-        run.id,
-        response(
-            run,
-            action="REVIEW",
-            review={
-                "verdict": "INCONCLUSIVE",
-                "truth_assessment": "Not established",
-                "proof_assessment": "Needs a lemma",
-                "issues": ["Missing lemma"],
-            },
-        ),
-    )
-    assert run.state == State.WAITING_FOR_USER and run.phase == Phase.SOLVE
-    assert run.candidates[-1].reviews[-1].verdict == "INCONCLUSIVE"

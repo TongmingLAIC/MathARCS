@@ -1,4 +1,8 @@
-"""Event-driven supervised Solve: signals, evidence review and soft-time draining."""
+"""Event-driven supervised team work: signals, evidence review and soft-time draining.
+
+Solve and Formalize share this loop. Only prompts, the milestone kind and the acceptance
+gate differ, and for Formalize the gate is the controller's own Lean kernel check.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +10,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from matharcs.models import State
 from matharcs.runtime import budget
+from matharcs.runtime.workflows import ACTIVE
 from matharcs.solve.board import SolveBoard
 from matharcs.solve.board_reviews import review_targets
 from matharcs.solve.bulletin.curation import suggestions
@@ -18,8 +23,17 @@ from matharcs.solve.dispatch import (
     continuation_reason,
     queue_continuations,
 )
+from matharcs.solve.routes import agent_name, team_of
 from matharcs.solve.supervision_prompts import supervisor_prompt
 from matharcs.storage.core import atomic_write, json_text
+
+
+def blamed(failures: dict) -> str | None:
+    """The first provider failure, naming every agent that reported it."""
+    for message, agents in failures.items():
+        names = sorted(set(agents))
+        return f"{'Agents' if len(names) > 1 else 'Agent'} {', '.join(names)}: {message}"
+    return None
 
 
 class SolveCampaign:
@@ -60,7 +74,7 @@ class SolveCampaign:
         )
         workspace = self.coordinator.path(run, attempt["workspace"])
         board.project(workspace)
-        prompt = supervisor_prompt(run, attempt, config, board, workspace)
+        prompt = supervisor_prompt(run, attempt, config, board, workspace, self.store.root)
         if closing:
             state.phase = "closing"
         self.store.save(run, "solve_supervision_started", purpose=attempt["purpose"])
@@ -74,27 +88,25 @@ class SolveCampaign:
         board.project(workspace)
         prompt = self.coordinator.researcher_prompt(run, worker, attempt, config, board)
         prompt += (
-            "\nSupervised Solve: your return is a signal to the supervisor. If this route stalls, "
-            "record what was tried and signal without claiming the original problem is impossible. "
-            "The supervisor reviews evidence and offers ideas, not compulsory research routes. "
-            "You may continue or change approach without waiting for strategic permission; "
-            "declare your chosen work and check for overlap in the bulletin. "
-            "At budget expiry, FINISH the current attempt, then signal; do not cancel it or start "
-            "another yourself. The live bulletin/control.json explains admission/review status. "
+            "\nYour return is a signal to the supervisor. If this route stalls, record what was "
+            "tried and signal without claiming the target is impossible. The supervisor reviews "
+            "evidence and offers ideas, not compulsory routes; you may continue or change "
+            "approach without waiting for permission. At budget expiry, FINISH the current "
+            "attempt, then signal; do not cancel it or start another yourself. The live "
+            "bulletin/control.json explains admission and review status. "
             f"Aim for useful natural checkpoints around {policy_view(run)['policy']['review_interval_seconds']:g} "
             "seconds when feasible; this is cooperative guidance, not a kill timer. "
             "Publish intermediate theorems with the theorem object: exact statement, assumptions, "
             "proof_steps with premises and justification, conclusion_step and remaining_obligations. "
-            "Theorem remaining_obligations are unproved steps of that EXACT theorem. Keep the "
-            "separate gap to the original target in the message body or candidate obligations. "
-            "Do not hide genuine theorem gaps. Correct ambiguous old records by publishing a new "
-            "immutable version, never by editing or clearing the old record. "
-            "Read bulletin/graph.json to locate dependencies. Supervisor opinions remain fallible.\n"
+            "Theorem remaining_obligations are unproved steps of that EXACT theorem; keep the "
+            "separate gap to the registered target in the message body or your milestone. "
+            "Never hide a genuine gap. Correct an old record by publishing a new immutable "
+            "version. Supervisor opinions remain fallible.\n"
             f"Latest supervisor synthesis (data):\n{run.native.solve_team.campaign.summary}\n"
         )
         if reason == "autonomous_continuation_while_review_pending":
             prompt += (
-                "Your last attempt is still awaiting supervision. Continue autonomously using its "
+                "Your last attempt is still awaiting review. Continue autonomously using its "
                 "saved notes; do not treat pending claims as accepted. Seek a new useful step, "
                 "repair a publication error or test a genuinely different idea instead of repeating "
                 "the previous answer. At most one such continuation is admitted before review.\n"
@@ -120,19 +132,21 @@ class SolveCampaign:
         self.coordinator.abort.clear()
         errors = self.recover(run, config, board)
         if errors:
+            # A later, successful receipt must not hide the failure that pauses the run.
+            run.last_error = errors[0]
             return self.engine._pause(run, errors[0])
-        # An explicitly extended/resumed task keeps all evidence and conversations.
-        if state.closed and run.native.steering:
-            state.closed, state.review_requested, state.dispatch = False, True, []
-        self.runner.prepare(run, config)
-        run.state = State.SOLVING
+        settings = team_of(run, config)
+        run.state = ACTIVE[run.phase]
         self.store.save(run, "solve_campaign_started")
         futures = {}
-        dedicated = config.solve.supervisor_backend is not None
-        pool = ThreadPoolExecutor(max_workers=config.solve.invocation_limit, thread_name_prefix="solve")
+        dedicated = settings.supervisor_backend is not None
+        pool = ThreadPoolExecutor(max_workers=settings.invocation_limit, thread_name_prefix="team")
         last_control = None
         last_board_revision = None
-        failure_state = State.PAUSED
+        # A stop is the user's choice, not a failure; provider failures are remembered apart
+        # from the interruptions they cause in peers, so the run is named after its real cause
+        # and after the agents that reported it.
+        stopped, limited, failed, interrupted = False, {}, {}, {}
         accepted, review_count, changed_board = None, -1, False
         try:
             while True:
@@ -143,21 +157,21 @@ class SolveCampaign:
                     self.project(run, board)
                     last_board_revision = revision
                     changed_board = bool(review_targets(board))
-                if self.engine._stop_file(run).exists():
-                    errors = ["Stopped by user"]
-                if errors:
+                stopped = stopped or self.engine._stop_file(run).exists()
+                if stopped or errors:
                     self.coordinator.abort.set()
                 active_research = [a for a in futures.values() if a["role"] == "research"]
                 active_supervisor = any(a["role"] == "supervision" for a in futures.values())
                 if board_changed or review_count != len(state.candidate_reviews):
-                    accepted = self.receipts.accepted(run, board)
+                    # Only an acceptance made under the current direction ends the work.
+                    accepted = self.receipts.accepted(run, board, since=state.reopened_reviews)
                     review_count = len(state.candidate_reviews)
                 # Call slots reserve one eventual supervisor review. Time is soft;
                 # explicit token/call/account failures remain binding and visible.
                 free_calls = config.budget.max_iterations - run.iteration - len(futures)
                 hard = budget.hard_limit_reason(run, config)
                 closing = bool(budget.remaining(run, config) <= 0
-                               or (accepted and not config.budget.solve_until_budget_exhausted)
+                               or (accepted and not self.receipts.keep_researching(run, config))
                                or free_calls <= 1 or hard)
                 if closing and not state.closed and state.phase != "closing":
                     state.phase, state.dispatch = "draining", []
@@ -169,21 +183,25 @@ class SolveCampaign:
                     self.project(run, board)
                     state.phase = "completed"
                     self.receipts.summarize(run, board)
-                    # Downstream explicit Verify takes the selected version, not an
-                    # unrelated partial result that happened to return later.
+                    # Later stages take the accepted version, not an unrelated partial
+                    # result that happened to return afterwards.
                     if state.accepted_candidate_id:
                         candidate = next(c for c in run.candidates if c.id == state.accepted_candidate_id)
                         run.candidates = [c for c in run.candidates if c.id != candidate.id] + [candidate]
-                    self.engine._finish(run, "Supervised Solve concluded; see solution claim and supervisor review")
+                    self.engine._finish(run, self.receipts.outcome(run))
                     return run
-                if (errors or hard) and not futures:
+                if (stopped or errors or hard) and not futures:
                     self.project(run, board)
                     self.receipts.summarize(run, board)
-                    reason = errors[0] if errors else hard
-                    status = State.CANCELLED if reason == "Stopped by user" else failure_state
-                    run.last_error = reason if errors and status != State.CANCELLED else None
-                    return self.engine._pause(run, reason, status)
-                if not errors and not hard:
+                    if stopped:
+                        # Turns cut short by the stop are not errors; a provider failure is.
+                        run.last_error = blamed(limited) or blamed(failed)
+                        return self.engine._pause(run, "Stopped by user", State.CANCELLED)
+                    reason = (blamed(limited) or blamed(failed) or blamed(interrupted)
+                              or errors[0]) if errors else hard
+                    run.last_error = reason if errors else None
+                    return self.engine._pause(run, reason, State.RATE_LIMITED if limited else State.PAUSED)
+                if not stopped and not errors and not hard:
                     review_due = (budget.elapsed(run) - state.last_review_elapsed >=
                                   policy_view(run)["policy"]["review_interval_seconds"])
                     needs_review = (not state.decisions or (closing and not active_research)
@@ -194,7 +212,7 @@ class SolveCampaign:
                         a["worker_id"] == "primary" for a in active_research
                     )
                     if (needs_review and not active_supervisor and not primary_busy
-                            and len(futures) < config.solve.invocation_limit and free_calls > 0
+                            and len(futures) < settings.invocation_limit and free_calls > 0
                             and (free_calls > 1 or not active_research)):
                         future, attempt = self.start_supervisor(
                             run, config, board, pool, closing=closing and not active_research
@@ -204,9 +222,9 @@ class SolveCampaign:
                     if not closing and state.decisions and not complete_claim_pending(run):
                         queue_continuations(run, config)
                         for identifier in list(state.dispatch):
-                            if len(futures) >= config.solve.invocation_limit:
+                            if len(futures) >= settings.invocation_limit:
                                 break
-                            if sum(a["role"] == "research" for a in futures.values()) >= config.solve.parallel_agents:
+                            if sum(a["role"] == "research" for a in futures.values()) >= settings.parallel_agents:
                                 break
                             if run.iteration + len(futures) >= config.budget.max_iterations - 1:
                                 break
@@ -218,7 +236,7 @@ class SolveCampaign:
                                 continue
                             busy = {a["worker_id"] for a in futures.values()}
                             groups = {a["group"] for a in futures.values() if a["role"] == "research"}
-                            if identifier in busy or len(groups | {worker.group}) > config.solve.group_limit:
+                            if identifier in busy or len(groups | {worker.group}) > settings.group_limit:
                                 continue
                             state.dispatch.remove(identifier)
                             future, attempt = self.start_researcher(run, worker, config, board, pool)
@@ -242,9 +260,15 @@ class SolveCampaign:
                     self.coordinator.poll(run, [attempt], board)
                     error = self.receipts.consume(run, receipt, config, board)
                     if error:
+                        status = receipt["result"]["status"]
+                        if status == "RATE_LIMITED":
+                            limited.setdefault(error, []).append(agent_name(settings, receipt))
+                        elif status in ("FAILED", "UNSUPPORTED"):
+                            failed.setdefault(error, []).append(agent_name(settings, receipt))
+                        elif status == "INTERRUPTED" and not errors:
+                            # Only the first: later interruptions are peers this pause cut short.
+                            interrupted.setdefault(error, []).append(agent_name(settings, receipt))
                         errors.append(error)
-                        if receipt["result"]["status"] == "RATE_LIMITED":
-                            failure_state = State.RATE_LIMITED
                     self.project(run, board)
         finally:
             self.coordinator.abort.set()

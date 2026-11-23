@@ -116,7 +116,7 @@ def registry(board, run=None, events=None):
         attempt = active.get(actor)
         report = latest.get(actor)
         task = (attempt or history.get(actor) or {}).get("task_id")
-        running = bool(attempt and str(run.state) == "SOLVING")
+        running = bool(attempt and str(run.state) in {"SOLVING", "FORMALIZING"})
         status = worker.state if worker else "idle"
         if status == "running" and not attempt:
             status = "interrupted"

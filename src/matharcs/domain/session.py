@@ -1,4 +1,4 @@
-"""Durable native sessions, Solve teams, and usage accounting fields."""
+"""Durable native sessions, research teams, and usage accounting fields."""
 
 from __future__ import annotations
 
@@ -15,18 +15,8 @@ class Usage(Model):
     cached_input_tokens: int | None = None
     measured_calls: int = 0
     unknown_calls: int = 0
-    external_cost_usd: float | None = 0
-
-
-class NativeFinalization(Model):
-    status: Literal["idle", "running", "completed", "incomplete"] = "idle"
-    research_limit_seconds: float = Field(default=0, ge=0)
-    started_elapsed_seconds: float = Field(default=0, ge=0)
-    deadline_elapsed_seconds: float = Field(default=0, ge=0)
-    task_id: str | None = None
-    reason: str | None = None
-    summary_path: str | None = None
-    candidate_id: str | None = None
+    # Provider accounts own billing; MathARCS only reports tokens.
+    external_cost_usd: float | None = None
 
 
 class SolveGroup(Model):
@@ -35,7 +25,7 @@ class SolveGroup(Model):
     mode: Literal["independent", "peer", "critique"] = "peer"
     objective: str = Field(min_length=1, max_length=8000,
                           description="Optional research suggestion, not a compulsory route. "
-                          "Researchers may choose another approach and declare it on the board.")
+                          "Agents may choose another approach and declare it on the board.")
 
 
 class SolveWorker(Model):
@@ -52,7 +42,7 @@ class SolveWorker(Model):
 
 
 class SolveCampaign(Model):
-    """Checkpointed supervisor/researcher handshake, separate from Verify."""
+    """Checkpointed supervisor/worker handshake shared by Solve and Formalize."""
 
     phase: Literal["planning", "researching", "draining", "closing", "completed"] = "planning"
     processed_tasks: list[str] = Field(default_factory=list)
@@ -67,13 +57,18 @@ class SolveCampaign(Model):
     summary: str = ""
     summary_path: str | None = None
     closed: bool = False
+    # Number of candidate reviews on record when the user last gave a new direction. An
+    # acceptance older than that stays on record but no longer ends the work by itself.
+    reopened_reviews: int = 0
+    # Supervision turns in a row that reached their deadline without a checkpoint. The first
+    # is continued in the same conversation; a second pauses the run.
+    supervision_overruns: int = 0
 
 
 class SolveTeam(Model):
     groups: list[SolveGroup] = Field(default_factory=list)
     workers: dict[str, SolveWorker] = Field(default_factory=dict)
     active_attempts: list[dict] = Field(default_factory=list)
-    pending_receipts: list[dict] = Field(default_factory=list)
     supervisor_session_id: str | None = None
     supervisor_response_id: str | None = None
     supervisor_usage: Usage = Field(default_factory=Usage)
@@ -83,17 +78,13 @@ class SolveTeam(Model):
 
 
 class NativeSession(Model):
+    # The single conversation of a Find or Organize assistant. Team workflows keep
+    # one conversation per worker in solve_team instead.
     solver_session_id: str | None = None
-    reviewer_session_id: str | None = None
-    reviewer_candidate_id: str | None = None
     solver_response_id: str | None = None
-    reviewer_response_id: str | None = None
     active_attempt: str | None = None
     pending_result: dict | None = None
     history: list[dict] = Field(default_factory=list)
     steering: str | None = None
     checkpoint_error: str | None = None
-    review_only: bool = False
-    candidate_conclude: bool = False
-    finalization: NativeFinalization = Field(default_factory=NativeFinalization)
     solve_team: SolveTeam = Field(default_factory=SolveTeam)

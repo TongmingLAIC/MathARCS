@@ -1,30 +1,19 @@
-"""Public browser application façade composed of requests, queries and commands.
-
-Keep the HTTP layer independent of presentation and workflow implementation.
-Request/settings imports remain available here for existing integrations.
-"""
+"""Public browser application façade composed of requests, queries and commands."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable
 
-from matharcs.config import Config, load_config
+from matharcs.config import load_config
+from matharcs.providers.pool import AgentPool
 from matharcs.storage.core import Store
 from matharcs.web.jobs import Jobs
 from matharcs.web.operations import WorkflowOperations
 from matharcs.web.queries import RunQueries
-from matharcs.web.requests import Overrides, ResumeRequest, StartRequest
-from matharcs.web.settings import config_summary, workspace_key
+from matharcs.web.requests import Options, ResumeRequest, StartRequest
+from matharcs.web.settings import workspace_key
 
-__all__ = [
-    "Overrides",
-    "ResumeRequest",
-    "StartRequest",
-    "WebService",
-    "config_summary",
-    "workspace_key",
-]
+__all__ = ["Options", "ResumeRequest", "StartRequest", "WebService", "workspace_key"]
 
 
 class WebService:
@@ -43,51 +32,24 @@ class WebService:
         return self.queries.summary(run)
 
     def bootstrap(self):
-        return self.queries.bootstrap(self.config)
-
-    def start(
-        self,
-        request: StartRequest,
-        *,
-        ensure_backend: Callable[[str, str], None] | None = None,
-        validate_model: Callable[[Config], None] | None = None,
-        ensure_agent_slots: Callable[[Config], None] | None = None,
-        ensure_config: Callable[[Config], None] | None = None,
-    ):
-        run = self.operations.start(
-            request,
-            ensure_backend=ensure_backend,
-            validate_model=validate_model,
-            ensure_agent_slots=ensure_agent_slots,
-            ensure_config=ensure_config,
+        return self.queries.bootstrap(
+            self.config, lambda config: AgentPool.load(self.store.root, config).public()
         )
-        return self.summary(run)
 
-    def ensure_review_source_idle(self, run_id, *, include_run_lock=True):
-        return self.operations.ensure_review_source_idle(run_id, include_run_lock=include_run_lock)
+    def start(self, request: StartRequest, *, ensure_ready=None):
+        return self.summary(self.operations.start(request, ensure_ready=ensure_ready))
 
     def export_organized(self, run_id):
         return self.queries.organized(self.operations.export_organized(run_id))
 
-    def resume(
-        self,
-        run_id,
-        request: ResumeRequest,
-        *,
-        ensure_backend: Callable[[str, str], None] | None = None,
-        ensure_agent_slots: Callable[[Config], None] | None = None,
-        ensure_config: Callable[[Config], None] | None = None,
-    ):
-        return self.summary(self.operations.resume(
-            run_id, request, ensure_backend=ensure_backend, ensure_agent_slots=ensure_agent_slots,
-            ensure_config=ensure_config,
-        ))
+    def resume(self, run_id, request: ResumeRequest, *, ensure_ready=None):
+        return self.summary(self.operations.resume(run_id, request, ensure_ready=ensure_ready))
 
     def stop(self, run_id):
         return self.summary(self.operations.stop(run_id))
 
-    def ensure_account_change_allowed(self, profile=None):
-        return self.operations.ensure_account_change_allowed(profile)
+    def ensure_account_change_allowed(self, identity=None):
+        return self.operations.ensure_account_change_allowed(identity)
 
     def text_artifact(self, run_id, relative, limit=200000):
         return self.queries.text_artifact(run_id, relative, limit)
@@ -97,6 +59,3 @@ class WebService:
 
     def detail(self, run_id):
         return self.queries.detail(run_id)
-
-    def solve_team_detail(self, run):
-        return self.queries.solve_team_detail(run)
