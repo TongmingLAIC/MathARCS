@@ -1,4 +1,4 @@
-"""Persistent official Codex sessions with native tools and ordinary final answers."""
+"""Persistent official Codex sessions with native tools, steerable while they work."""
 
 from __future__ import annotations
 
@@ -7,10 +7,20 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from uuid import UUID
 
+from matharcs import __version__
+from matharcs.models import now
+from matharcs.providers.app_server import (
+    DELTA_ITEM_LIMIT,
+    LIVE_LIMIT,
+    AppServer,
+    AppServerError,
+    Translator,
+)
 from matharcs.providers.base import BackendResult, BackendStatus, WorkBackend
 from matharcs.providers.metadata import session_path, session_runtime, turn_usage
 from matharcs.storage.core import atomic_write, json_text, safe_path
@@ -54,13 +64,14 @@ def provider_error(event) -> str:
 
 
 class NativeWorkBackend(WorkBackend):
-    required_flags = ("--json", "--output-last-message", "--sandbox")
+    """One Codex turn per `codex app-server` process; the conversation persists between them."""
 
     def capabilities(self):
         return {
             **super().capabilities(),
             "persistent_sessions": True,
             "native_tools": True,
+            "steering": True,
             "sandbox": "workspace-write",
             "user_configuration": "isolated MathARCS Codex home with explicit run overrides",
         }
@@ -90,7 +101,10 @@ class NativeWorkBackend(WorkBackend):
             return  # Finished or PID reused; never signal an unrelated process.
         try:
             args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-            if str(directory / "answer.md").encode() not in args or os.getpgid(pid) != pid:
+            # An app-server names no attempt file; its working directory is the attempt's workspace.
+            known = b"app-server" in args and isinstance(data.get("cwd"), str) and (
+                os.readlink(f"/proc/{pid}/cwd") == data["cwd"])
+            if not (known or str(directory / "answer.md").encode() in args) or os.getpgid(pid) != pid:
                 raise ValueError("Previous native process identity could not be confirmed")
             os.killpg(pid, signal.SIGTERM)
             deadline = time.monotonic() + 2
@@ -104,27 +118,11 @@ class NativeWorkBackend(WorkBackend):
     def native_command(
         self, directory: Path, workspace: Path, session_id: str | None, reviewer: bool = False
     ) -> list[str]:
-        command = [
-            self.executable,
-            *self.identity.overrides(),
-            "exec",
-            "--cd",
-            str(workspace),
-            "--sandbox",
-            "workspace-write",
-        ]
+        """The app-server process of one turn; its thread and turn are opened over stdio."""
+        command = [self.executable, *self.identity.overrides(), "app-server", "--listen", "stdio://"]
         if self.config.codex_profile:
-            command += ["--profile", self.config.codex_profile]
-        if session_id:
-            UUID(session_id)  # Never use --last: it can select an unrelated user's conversation.
-            command.append("resume")
+            command += ["-c", f"profile={json.dumps(self.config.codex_profile)}"]
         command += self.authentication_overrides()
-        command += [
-            "--json",
-            "--skip-git-repo-check",
-            "--output-last-message",
-            str(directory / "answer.md"),
-        ]
         settings = {
             "approval_policy": "never",
             "sandbox_mode": "workspace-write",
@@ -134,6 +132,11 @@ class NativeWorkBackend(WorkBackend):
             "sandbox_workspace_write.exclude_slash_tmp": True,
             "web_search": self.config.native_web_search,
             "features.shell_tool": True,
+            # MathARCS's prompt is an agent's whole brief. A workspace inside a repository must
+            # not inherit that repository's AGENTS.md, skills or Codex configuration (no project
+            # root above the workspace), nor an AGENTS.md in the workspace itself (no bytes).
+            "project_root_markers": [],
+            "project_doc_max_bytes": 0,
         }
         if self.config.native_multi_agent is not None:
             settings["features.multi_agent"] = self.config.native_multi_agent
@@ -143,13 +146,11 @@ class NativeWorkBackend(WorkBackend):
             settings["features.memories"] = False
         if self.config.reasoning_effort is not None:
             settings["model_reasoning_effort"] = self.config.reasoning_effort
+        if self.config.model:
+            settings["model"] = self.config.model
         for key, value in settings.items():
             command += ["-c", f"{key}={json.dumps(value)}"]
-        if self.config.model:
-            command += ["--model", self.config.model]
-        if session_id:
-            command.append(session_id)
-        return command + ["-"]
+        return command
 
     def invoke_native(
         self,
@@ -161,7 +162,11 @@ class NativeWorkBackend(WorkBackend):
         reviewer: bool = False,
         cancelled=lambda: False,
         on_session=lambda session_id: None,
+        steering=lambda: [],
     ) -> BackendResult:
+        """Run one turn. `steering()` returns messages a person sent this seat meanwhile
+        ({"id", "text"}); each is steered into the running turn and confirmed in `steer.jsonl`
+        only once Codex shows it in the conversation."""
         started = time.monotonic()
         try:
             if self.config.codex_auth == "api_key":
@@ -185,6 +190,8 @@ class NativeWorkBackend(WorkBackend):
             return BackendResult(BackendStatus.UNSUPPORTED, error=str(error))
         if time.monotonic() - started >= timeout:
             return BackendResult(BackendStatus.INTERRUPTED, error="Time budget exhausted in setup")
+        if session_id:
+            UUID(session_id)  # Resume only the exact conversation this seat owns.
         directory.mkdir(parents=True, exist_ok=True)
         workspace.mkdir(parents=True, exist_ok=True)
         if any((directory / name).exists() for name in ("answer.md", "command.json")):
@@ -209,8 +216,9 @@ class NativeWorkBackend(WorkBackend):
         saw_session, completed = False, False
         session_error = False
         progress_path = directory / "progress.md"
-        process = None
+        process = server = None
         activity = ActivityReporter(directory)
+        steered, accepted = set(), {}
 
         def consume(reader):
             nonlocal observed_session, saw_session, last_message, outcome, completed, session_error
@@ -246,7 +254,7 @@ class NativeWorkBackend(WorkBackend):
                     on_session(value)  # Commit immediately, even if the turn is later interrupted.
                 if kind == "turn.completed":
                     completed = True
-                    usage.clear()  # The current CLI reports a session total, not additive events.
+                    usage.clear()  # Codex reports the session's running total, not a turn's share.
                     for key, value in (event.get("usage") or {}).items():
                         if isinstance(value, int) and value >= 0:
                             usage[key] = value
@@ -260,6 +268,13 @@ class NativeWorkBackend(WorkBackend):
                     if (kind == "item.completed" and saw_session and not session_error
                         and item.get("status") in (None, "completed") and not item.get("error")):
                         search_queries.update(queries_from_call(item))
+                    if (kind == "item.completed" and item.get("type") == "user_message"
+                            and item.get("client_id") in accepted):
+                        # Codex now shows the message in the conversation: it has been delivered.
+                        identifier = item["client_id"]
+                        with (directory / "steer.jsonl").open("a", encoding="utf-8") as record:
+                            record.write(json.dumps({"id": identifier, "turn": accepted.pop(identifier),
+                                                     "at": now()}) + "\n")
                     if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                         last_message = item["text"]
                         if kind == "item.completed":
@@ -289,17 +304,46 @@ class NativeWorkBackend(WorkBackend):
                         runtime[key] = event[key]
 
         event_path = directory / "codex.events.jsonl"
+        translator, finished = Translator(), threading.Event()
+        live_bytes, live_items = 0, {}
+        write_lock = threading.Lock()
         with (
-            event_path.open("w") as stdout,
+            event_path.open("w") as events,
             event_path.open() as reader,
+            (directory / "codex.live.jsonl").open("w") as live,
             (directory / "codex.stderr.txt").open("w+") as stderr,
-            (directory / "prompt.md").open() as stdin,
         ):
+            def record(event):
+                with write_lock:
+                    events.write(json.dumps(event, ensure_ascii=False) + "\n")
+                    events.flush()
+
+            def notification(message):
+                # Called on the reader thread: record, never decide.
+                nonlocal live_bytes
+                delta = translator.delta(message)
+                if delta is not None:
+                    seen = live_items.get(delta["id"], 0)
+                    text = delta["text"][: max(0, DELTA_ITEM_LIMIT - seen)]
+                    line = json.dumps({**delta, "text": text}, ensure_ascii=False) + "\n"
+                    if text and live_bytes + len(line) <= LIVE_LIMIT:
+                        live_items[delta["id"]] = seen + len(text)
+                        live_bytes += len(line)
+                        live.write(line)
+                        live.flush()
+                    return
+                event = translator.event(message)
+                if event is not None:
+                    record(event)
+                if message.get("method") == "turn/completed":
+                    finished.set()
+
+            thread_id = turn_id = None
             try:
                 process = subprocess.Popen(
                     command,
-                    stdin=stdin,
-                    stdout=stdout,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
                     stderr=stderr,
                     cwd=workspace,
                     env=environment,
@@ -311,10 +355,42 @@ class NativeWorkBackend(WorkBackend):
                         {
                             "pid": process.pid,
                             "start": self.process_start(process.pid),
+                            "cwd": str(workspace),
                         }
                     ),
                 )
-                while process.poll() is None:
+                server = AppServer(process, notification)
+
+                def remaining(cap=120.0):
+                    return max(0.5, min(cap, timeout - (time.monotonic() - started)))
+
+                server.request("initialize", {
+                    "clientInfo": {"name": "matharcs", "title": "MathARCS", "version": __version__},
+                    "capabilities": {},
+                }, remaining())
+                server.notify("initialized")
+                options = {"cwd": str(workspace), "sandbox": "workspace-write", "approvalPolicy": "never"}
+                if self.config.model:
+                    options["model"] = self.config.model
+                method = "thread/resume" if session_id else "thread/start"
+                opened = server.request(
+                    method, {"threadId": session_id, **options} if session_id else options, remaining()
+                )
+                thread = opened.get("thread") if isinstance(opened.get("thread"), dict) else {}
+                thread_id = thread.get("id")
+                sandbox = opened.get("sandbox")
+                if isinstance(sandbox, dict) and sandbox.get("type") not in (None, "workspaceWrite"):
+                    raise ValueError("Codex did not apply the workspace-write sandbox")
+                atomic_write(directory / "thread.json", json_text({"method": method, "thread_id": thread_id}))
+                record({"type": "thread.started", "thread_id": thread_id})
+                consume(reader)
+                if outcome:
+                    raise RuntimeError(outcome)
+                opened = server.request("turn/start", {
+                    "threadId": thread_id, "input": [{"type": "text", "text": prompt}],
+                }, remaining())
+                turn_id = (opened.get("turn") or {}).get("id")
+                while not finished.is_set() and process.poll() is None:
                     consume(reader)
                     if outcome:
                         break
@@ -325,24 +401,57 @@ class NativeWorkBackend(WorkBackend):
                         outcome = "Native turn time budget reached; resume the same session"
                         break
                     if (
-                        os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size
+                        os.fstat(events.fileno()).st_size + os.fstat(stderr.fileno()).st_size
                         > self.config.native_max_log_bytes
                     ):
                         outcome = "Native event log limit reached; artifacts preserved"
                         break
+                    for message in steering():
+                        if message["id"] in steered or finished.is_set():
+                            continue
+                        steered.add(message["id"])
+                        try:
+                            server.request("turn/steer", {
+                                "threadId": thread_id, "expectedTurnId": turn_id,
+                                "clientUserMessageId": message["id"],
+                                "input": [{"type": "text", "text": message["text"]}],
+                            }, 10)
+                            accepted[message["id"]] = turn_id
+                        except (AppServerError, TimeoutError, ConnectionError, OSError):
+                            # The turn ended first: the message waits for this seat's next turn.
+                            pass
                     time.sleep(0.1)
+                if outcome and turn_id and process.poll() is None:
+                    try:  # Let Codex record the abort before its process stops.
+                        server.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, 2)
+                    except (AppServerError, TimeoutError, ConnectionError, OSError):
+                        pass
             except KeyboardInterrupt:
                 outcome = "Interrupted by user; native session preserved"
+            except (AppServerError, TimeoutError, ConnectionError, ValueError, RuntimeError) as error:
+                if time.monotonic() - started >= timeout:
+                    outcome = outcome or "Native turn time budget reached; resume the same session"
+                elif not outcome:
+                    # Codex refused to open the conversation or the turn: a failure, in its words.
+                    errors.append(str(error))
+                    messages.append(str(error))
             except OSError as error:
                 return BackendResult(BackendStatus.FAILED, error=str(error))
             finally:
+                if server is not None:
+                    server.close()
                 if process and process.poll() is None:
-                    os.killpg(process.pid, signal.SIGTERM)
                     try:
                         process.wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait()
+                        os.killpg(process.pid, signal.SIGTERM)
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(process.pid, signal.SIGKILL)
+                            process.wait()
+                if server is not None:
+                    server.reader.join(timeout=2)
             consume(reader)
             stderr.seek(0)
             diagnostic = "\n".join(errors) + "\n" + stderr.read(20000)
@@ -374,20 +483,21 @@ class NativeWorkBackend(WorkBackend):
         metadata = dict(
             text=text,
             usage=usage,
-            invoked=True,
+            invoked=process is not None,
             session_id=observed_session,
             runtime=runtime,
             artifacts=[str(event_path)],
         )
         if outcome:
             return BackendResult(BackendStatus.INTERRUPTED, error=outcome, **metadata)
-        if process.returncode != 0 or not completed:
+        if not completed:
             limited = any(
                 word in diagnostic.lower()
                 for word in (
                     "rate_limit",
                     "rate limit",
                     "usage limit",
+                    "usagelimitexceeded",
                     "quota",
                     "429",
                 )

@@ -118,7 +118,7 @@ with Path(os.environ['CHECK_LOG']).open('a') as file:
 if '--version' in sys.argv:
     print('codex-test-local')
 elif '--help' in sys.argv:
-    print('--json --output-last-message --sandbox resume')
+    print('--json --output-last-message --sandbox resume --listen')
 else:
     print('Logged in using ChatGPT')
 ''')

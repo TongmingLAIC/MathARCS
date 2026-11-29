@@ -12,7 +12,13 @@ from matharcs.cli.common import friendly, resources
 from matharcs.config import DEFAULT_AGENT, Agent, BackendConfig
 from matharcs.providers.base import resolve_codex
 from matharcs.providers.codex import NativeWorkBackend
-from matharcs.providers.pool import AgentPool, AgentRoster, AgentRosterStore, resolve_backend
+from matharcs.providers.pool import (
+    AgentPool,
+    AgentRoster,
+    AgentRosterStore,
+    DefaultAgent,
+    resolve_backend,
+)
 
 app = typer.Typer(no_args_is_help=False, help="The agent pool: who can be seated in a task.")
 
@@ -119,7 +125,7 @@ def add(
     roster = roster_store.load()
     agents = [item for item in roster.agents if item.id != agent_id]
     agents.append(Agent(id=agent_id, label=label, backend=backend))
-    roster_store.save(AgentRoster(agents=agents))
+    roster_store.save(AgentRoster(agents=agents, default=roster.default))
     typer.echo(f"Added {agent_id} ({kind.value}).")
     if kind == Kind.codex and not account:
         typer.echo(f"Sign it in with: matharcs agents login {agent_id}   (or in the browser's Agent pool)")
@@ -128,13 +134,18 @@ def add(
 @app.command()
 @friendly
 def remove(ctx: typer.Context, agent_id: str):
-    """Remove a workspace pool agent. Saved runs keep their own pinned copy of it."""
+    """Remove a pool agent. Saved runs keep their own pinned copy of it."""
     store, config = resources(ctx)
     roster_store = AgentRosterStore(store.root)
     roster = roster_store.load()
+    if agent_id == DEFAULT_AGENT:
+        # config.yaml's agent: taken out of the pool, config.yaml itself unchanged.
+        roster_store.save(AgentRoster(agents=roster.agents, default=DefaultAgent(removed=True)))
+        typer.echo("Removed default from the pool. config.yaml is unchanged and its login directory was left untouched.")
+        return
     if not any(item.id == agent_id for item in roster.agents):
         raise ValueError(f"{agent_id!r} is not a workspace pool agent (config.yaml entries are edited there)")
-    roster_store.save(AgentRoster(agents=[item for item in roster.agents if item.id != agent_id]))
+    roster_store.save(AgentRoster(agents=[item for item in roster.agents if item.id != agent_id], default=roster.default))
     typer.echo(f"Removed {agent_id}. Its saved login directory under .matharcs/ was left untouched.")
 
 

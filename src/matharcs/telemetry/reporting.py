@@ -192,6 +192,18 @@ def report(store: Store, run: Run):
         sections += _candidates(run) or ["No result has been submitted yet."]
         if campaign.summary_path:
             sections.append(f"[Team summary]({campaign.summary_path}) · board: `workspace/bulletin/`")
+    sent = run.native.solve_team.operator_messages
+    if sent:
+        delivered = sum(bool(message.get("delivered")) for message in sent)
+        sections += ["## Human messages",
+                     f"{delivered} message(s) from the person running this experiment reached its agents "
+                     "during the run, so its results were not produced without human input."]
+        for message in sent:
+            how = message.get("delivered") or {}
+            reached = {"steer": "steered into the running turn", "prompt": "placed in the next prompt"}.get(
+                how.get("how"), "not delivered")
+            sections.append(f"- `{message['seat']}` · {message['at']} · {reached}"
+                            + (f" (`{how['turn']}`)" if how.get("turn") else "") + f"\n\n  > {message['text']}")
     sections += [
         "## Reproducibility",
         "```json\n" + json.dumps({"budget": run.config.get("budget"), "environment": run.environment},

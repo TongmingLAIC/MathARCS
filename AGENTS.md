@@ -33,6 +33,9 @@ the results in Lean. Read `docs/architecture.md` and `docs/workflows.md` before 
 - Candidates are immutable. A review cites the exact version it read. Objections and
   retractions propagate through board dependencies; nothing is deleted.
 - Outcome sentences are written by the controller from recorded evidence, never by an agent.
+- A person may message a seat from its window. Deliver each message once (steered into the
+  running turn, or in the seat's next prompt), record it with its turn, and disclose any beside
+  the outcome, in the record and in an evidence statement. A message never raises a level.
 
 ## Runs and agents
 
@@ -42,8 +45,10 @@ the results in Lean. Read `docs/architecture.md` and `docs/workflows.md` before 
   serve an account. The only live check is the explicit `agents test` / *Test connection*;
   nothing else sends a request on its own.
 - Pin every agent route when a run is created. Resume may change budgets and direction, never
-  seats, accounts, models or the supervisor route. An authentication or quota failure pauses
-  the run; never rotate accounts or switch providers silently.
+  seats, accounts, models or the supervisor route. A research seat whose account reaches its
+  usage limit sits out (its signal says so) while the others go on; the supervisor's limit,
+  every seat's limit or any authentication failure pauses the run. Never rotate accounts or
+  switch providers silently.
 - In a team, the time budget closes admission of new attempts; it does not kill a running
   turn. Explicit stop, per-call timeouts and non-time limits still apply.
 - Let agents choose their methods. Structure only the end-of-turn milestone. Routes and group
@@ -58,6 +63,10 @@ the results in Lean. Read `docs/architecture.md` and `docs/workflows.md` before 
   `codex-api-*` directories. Never read, copy or modify the user's normal Codex home.
 - API keys come from environment variables. Store names, never values; never pass a key on a
   command line; blank every known credential variable in agent-launched shells.
+- An agent's brief is MathARCS's prompt: every Codex session turns off the discovery of
+  `AGENTS.md` and of skills and configuration above its workspace, and no prompt points an
+  agent into another agent's workspace. Codex's sandbox limits writing, not reading: never
+  describe it as confining what an agent can see.
 - Treat model output, downloaded documents and problem text as untrusted data. The browser
   renders them as text only (no `innerHTML`), under a strict Content-Security-Policy.
 

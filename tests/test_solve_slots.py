@@ -4,7 +4,6 @@ import json
 import os
 import re
 import threading
-import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -374,30 +373,26 @@ def test_mixed_pending_research_does_not_discount_remote_time(store):
     assert budget.interrupted_elapsed(run, resources) is None
 
 
-def test_mixed_rate_limit_stops_without_switching_accounts(store, monkeypatch):
-    calls, barrier = [], threading.Barrier(2)
+def test_a_limited_seat_sits_out_and_its_work_never_moves_to_another_account(store, monkeypatch):
+    calls, limited = [], []
 
     class LimitedBackend(RoutedBackend):
         def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
-            if prompt.startswith("Task: SOLVE global supervision"):
-                return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
-            calls.append({"mode": self.config.mode, "key": self.config.chat.api_key_env})
-            barrier.wait(timeout=5)
-            if self.config.mode == "chat":
+            if not prompt.startswith("Task: SOLVE global supervision") and self.config.mode == "chat":
+                limited.append(self.config.chat.api_key_env)
+                kwargs["on_session"](f"chat:{self.config.chat.api_key_env}:researcher")
                 return BackendResult(BackendStatus.RATE_LIMITED, invoked=True, error="Rate limit fixture")
-            # The peer on the other account is cancelled, never given the limited seat's work.
-            limit = time.monotonic() + 5
-            while not kwargs["cancelled"]() and time.monotonic() < limit:
-                time.sleep(0.01)
-            return BackendResult(BackendStatus.INTERRUPTED, invoked=True)
+            return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
 
-    install_routes(monkeypatch, factory=lambda config, root: LimitedBackend(config, []))
+    install_routes(monkeypatch, factory=lambda config, root: LimitedBackend(config, calls))
     engine = Orchestrator(store)
     run = engine.drive(engine.create(slot_config(), problem(), workflow=Workflow.SOLVE).id)
-    assert run.state == State.RATE_LIMITED, run.last_error
-    assert run.last_error == "Agent agent-2: Rate limit fixture"
-    assert len(calls) == 2 and {call["mode"] for call in calls} == {"codex", "chat"}
-    assert not run.native.solve_team.active_attempts
+    assert run.state == State.COMPLETED, run.last_error
+    # The limited seat was asked once; every other research turn stayed on its own route.
+    assert limited == ["TEST_AGENT_2_KEY"]
+    researchers = [call for call in calls if call["role"] == "researcher"]
+    assert researchers and all(call["backend"].mode == "codex" for call in researchers)
+    assert run.native.solve_team.workers["slot-agent-2"].state == "limited"
 
 
 def test_a_failure_is_attributed_to_the_pool_agent_and_to_its_seat_when_they_differ(store):

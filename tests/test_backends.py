@@ -7,6 +7,7 @@ import threading
 import time
 
 import pytest
+from fake_app_server import PREAMBLE
 
 from matharcs.config import BackendConfig, Config
 from matharcs.models import State, Workflow
@@ -35,7 +36,7 @@ elif args[-2:] == ['login', 'status']:
     print('Logged in using API key' if behavior == 'api_auth' else 'Logged in using ChatGPT')
     sys.exit(1 if behavior == 'no_login' else 0)
 elif '--help' in args:
-    print('--json --output-last-message --sandbox resume')
+    print('--json --output-last-message --sandbox resume --listen')
 else:
     if behavior == 'slow':
         time.sleep(20)
@@ -57,7 +58,7 @@ else:
     fields = dict(line.split(': ', 1) for line in prompt.splitlines()
                   if line.startswith(('run_id: ', 'task_id: ')))
     # One persistent session; its record carries the cumulative token counters, as Codex's does.
-    session = args[-2] if 'resume' in args else str(uuid.uuid4())
+    session = args[-2] if 'resume' in args else os.environ.get('MATHARCS_FAKE_THREAD_ID') or str(uuid.uuid4())
     record = Path(os.environ['CODEX_HOME']) / 'sessions' / (session + '.jsonl')
     record.parent.mkdir(parents=True, exist_ok=True)
     total = (json.loads(record.read_text().splitlines()[-1])['payload']['info']['total_token_usage']
@@ -82,7 +83,7 @@ else:
 @pytest.fixture
 def fake_codex(tmp_path):
     path = tmp_path / "codex"
-    path.write_text(f"#!{sys.executable}\n" + FAKE)
+    path.write_text(f"#!{sys.executable}\n" + PREAMBLE + FAKE)
     path.chmod(0o755)
     return str(path)
 
@@ -110,9 +111,12 @@ def test_codex_invokes_real_process_and_accounts_reported_usage(store, config, f
     assert 'forced_login_method="chatgpt"' in command
     assert "features.shell_tool=true" in command and 'sandbox_mode="workspace-write"' in command
     assert "--dangerously-bypass-approvals-and-sandbox" not in command
-    # The second turn continues the first one's session instead of starting another.
-    assert "resume" not in command
-    assert "resume" in continued and run.native.solver_session_id in continued
+    assert "app-server" in command and command == continued
+    # The second turn continues the first one's conversation instead of starting another.
+    opened = [json.loads((root / turn["answer"]).with_name("thread.json").read_text())
+              for turn in run.native.history]
+    assert [item["method"] for item in opened] == ["thread/start", "thread/resume"]
+    assert opened[1]["thread_id"] == opened[0]["thread_id"] == run.native.solver_session_id
 
 
 @pytest.mark.parametrize("behavior", ["api_auth", "no_login"])
@@ -369,7 +373,8 @@ def test_checks_and_execution_use_workspace_account(
     assert all(not entry["api_key_present"] for entry in entries)
     assert all(entry["sqlite"] != str(local_home / "db") for entry in entries)
     assert ["login" in entry["args"] for entry in entries] == [False, True, False, False]
-    assert ["exec" in entry["args"] for entry in entries] == [False, False, True, True]
+    assert ["app-server" in entry["args"] for entry in entries] == [False, False, True, False]
+    assert ["exec" in entry["args"] for entry in entries] == [False, False, False, True]
     for entry in entries:
         if "login" in entry["args"] or "--output-last-message" in entry["args"]:
             assert 'cli_auth_credentials_store="file"' in entry["args"]

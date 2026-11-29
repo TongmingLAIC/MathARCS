@@ -136,7 +136,8 @@ runs/run-xxxxxxxxxxxx/
   config.yaml               the frozen configuration, including the pinned seats
   metadata.json  checkpoints/  events.jsonl  metrics.json  usage.json
   candidates/               every submitted version, immutable
-  tasks/<task>/<attempt>/   prompt, answer, visible progress, raw events, receipt
+  tasks/<task>/<attempt>/   prompt, answer, visible progress, raw events, live text, receipt
+  operator-messages.jsonl   messages sent from seat windows; deliveries are in the checkpoint
   workspace/                the first worker's workspace (its bulletin/ is the board view)
   solve-workspaces/<id>/    the other workers' and the supervisor's workspaces
   solve-board/materials/    files frozen when they were published on the board

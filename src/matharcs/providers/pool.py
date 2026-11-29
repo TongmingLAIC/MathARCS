@@ -5,7 +5,8 @@ its subscription credentials; every API key stays in the launching environment.
 
 Three sources form the pool, in this order: the built-in ``default`` agent (the
 ``backend`` section), ``agents`` in config.yaml, and ``.matharcs/agents.json`` written by
-the browser's Agent pool page or ``matharcs agents``.
+the browser's Agent pool page or ``matharcs agents``. That file may also hold the browser's
+edits to ``default``, which replace the few route settings the page can change.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from matharcs.config import (
     DEFAULT_AGENT,
@@ -23,6 +24,7 @@ from matharcs.config import (
     AgentSlot,
     BackendConfig,
     Config,
+    load_config,
     migrate_backend,
 )
 from matharcs.models import Model, Workflow
@@ -43,10 +45,36 @@ def _no_embedded_secrets(value):
             _no_embedded_secrets(item)
 
 
+# What the browser may change about the default agent; config.yaml keeps everything else.
+DEFAULT_FIELDS = ("mode", "provider", "model", "reasoning_effort", "codex_auth", "codex_api_key_env")
+DEFAULT_CHAT_FIELDS = ("api_key_env", "base_url")
+
+
+class DefaultAgent(Model):
+    """The browser's edits to the agent that config.yaml's ``backend`` section defines (id
+    ``default``), or its removal from the pool. It is a peer of every other agent; only where
+    its settings start from differs."""
+
+    label: str | None = Field(default=None, min_length=1, max_length=100)
+    backend: dict = Field(default_factory=dict)
+    removed: bool = False
+
+    @field_validator("backend")
+    @classmethod
+    def editable_settings(cls, value):
+        chat = value.get("chat", {})
+        if (set(value) - {*DEFAULT_FIELDS, "chat"} or not isinstance(chat, dict)
+                or set(chat) - set(DEFAULT_CHAT_FIELDS)):
+            raise ValueError("Only the default agent's type, model, reasoning effort and key "
+                             "settings can be changed here; edit the rest in config.yaml")
+        return value
+
+
 class AgentRoster(Model):
     """Workspace-local pool entries, editable from the browser and the CLI."""
 
     agents: list[Agent] = Field(default_factory=list, max_length=64)
+    default: DefaultAgent | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -113,6 +141,24 @@ class AgentRosterStore:
             Path(temporary).unlink(missing_ok=True)
 
 
+def apply_default(config: Config, edits: DefaultAgent | None) -> Config:
+    """config.yaml with the default agent's route as edited in the browser."""
+    if edits is None or edits.removed or not edits.backend:
+        return config
+    data = config.backend.model_dump(mode="json")
+    data.update({key: edits.backend[key] for key in DEFAULT_FIELDS if key in edits.backend})
+    if edits.backend.get("provider") and "mode" not in edits.backend:
+        data["mode"] = "codex" if edits.backend["provider"] == "codex" else "chat"
+    data["chat"] = {**data["chat"], **edits.backend.get("chat", {})}
+    return config.model_copy(update={"backend": resolve_backend(config, BackendConfig.model_validate(data))})
+
+
+def workspace_config(root, path=None) -> Config:
+    """The configuration a new task starts from: config.yaml, with the browser's edits to
+    the default agent. Saved runs keep the configuration they were created with."""
+    return apply_default(load_config(root, path), AgentRosterStore(root).load().default)
+
+
 def resolve_backend(config: Config, backend: BackendConfig) -> BackendConfig:
     """Resolve a provider alias against this workspace and check declared capabilities."""
     data = config.model_dump()
@@ -131,9 +177,12 @@ class AgentPool:
 
     def __init__(self, config: Config, roster: AgentRoster | None = None):
         self.config = config
-        self.entries: dict[str, tuple[Agent, str]] = {
-            DEFAULT_AGENT: (Agent(id=DEFAULT_AGENT, backend=config.backend.model_copy(deep=True)), "builtin"),
-        }
+        self.default_edits = roster.default if roster else None
+        label = self.default_edits.label if self.default_edits else None
+        self.entries: dict[str, tuple[Agent, str]] = {}
+        if not self.removed_default:
+            self.entries[DEFAULT_AGENT] = (
+                Agent(id=DEFAULT_AGENT, label=label, backend=config.backend.model_copy(deep=True)), "builtin")
         for agent in config.agents:
             self.entries[agent.id] = (agent, "config")
         for agent in (roster.agents if roster else []):
@@ -143,6 +192,16 @@ class AgentPool:
     @classmethod
     def load(cls, root, config: Config) -> AgentPool:
         return cls(config, AgentRosterStore(root).load())
+
+    @property
+    def removed_default(self) -> bool:
+        return bool(self.default_edits and self.default_edits.removed)
+
+    def first(self) -> str:
+        """The agent a task uses when it names none: the first in the pool, whichever it is."""
+        if not self.entries:
+            raise ValueError("The agent pool is empty: add an agent on the Agent pool page or with matharcs agents add")
+        return next(iter(self.entries))
 
     def __contains__(self, identifier) -> bool:
         return identifier in self.entries
@@ -210,6 +269,12 @@ class AgentPool:
                 "web_search": backend.native_web_search if backend.mode == "codex" else None,
                 "editable": source == "workspace",
                 "backend": backend.model_dump(mode="json") if source == "workspace" else None,
+                # The default agent is edited in place, over config.yaml: only the settings the
+                # page may change are shown, never its command or other connection details.
+                "customized": source == "builtin" and self.default_edits is not None,
+                "settings": {**{key: getattr(backend, key) for key in DEFAULT_FIELDS},
+                             "chat": {key: getattr(backend.chat, key) for key in DEFAULT_CHAT_FIELDS}}
+                if source == "builtin" else None,
             })
         return result
 
@@ -249,7 +314,7 @@ def assign(config: Config, workflow, pool: AgentPool, *, agents: list[str] | Non
             dedicated = team.supervisor_backend
         else:
             if selection is None:
-                selection = [DEFAULT_AGENT] * (team.parallel_agents or 1)
+                selection = [pool.first()] * (team.parallel_agents or 1)
             seats = pool.seats(list(selection))
             chosen = supervisor if supervisor is not None else team.supervisor
             dedicated = pool.get(chosen).backend if chosen else None
@@ -267,7 +332,7 @@ def assign(config: Config, workflow, pool: AgentPool, *, agents: list[str] | Non
         if agents is not None or supervisor is not None:
             raise ValueError(f"{workflow.value} uses one assistant; choose it with agent")
         settings = getattr(config, workflow.value)
-        chosen = agent or settings.agent or DEFAULT_AGENT
+        chosen = agent or settings.agent or pool.first()
         data[workflow.value]["agent"] = chosen
         data["backend"] = _override(config, pool.get(chosen).backend, model, reasoning_effort).model_dump()
     result = Config.model_validate(data)

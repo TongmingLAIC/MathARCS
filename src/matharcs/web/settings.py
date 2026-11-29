@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from matharcs.config import DEFAULT_AGENT, BackendConfig, Config
+from matharcs.config import BackendConfig, Config
 from matharcs.models import Workflow, digest
 from matharcs.providers.pool import team_summary
 
@@ -17,7 +17,8 @@ def workspace_defaults(config: Config) -> dict:
     """What a new task uses unless the form says otherwise."""
 
     def team(settings):
-        return {"agents": settings.agents or [DEFAULT_AGENT] * (settings.parallel_agents or 1),
+        # A new task names its own agents unless config.yaml chose a team; none is preferred.
+        return {"agents": settings.agents or [],
                 "supervisor": settings.supervisor, "max_groups": settings.max_groups,
                 "adaptive_coordination": settings.adaptive_coordination,
                 "board_review_interval_seconds": settings.board_review_interval_seconds}
@@ -30,8 +31,8 @@ def workspace_defaults(config: Config) -> dict:
         "allow_api_billing": config.budget.allow_api_billing,
         "solve": team(config.solve),
         "formalize": team(config.formalize),
-        "find": {"agent": config.find.agent or DEFAULT_AGENT},
-        "organize": {"agent": config.organize.agent or DEFAULT_AGENT},
+        "find": {"agent": config.find.agent},
+        "organize": {"agent": config.organize.agent},
         "resource_limits": config.resources.model_dump(),
     }
 

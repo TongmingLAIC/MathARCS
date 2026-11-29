@@ -7,7 +7,7 @@ never retried automatically; final response usage is summed across the chain.
 import json
 import time
 
-from matharcs.models import digest
+from matharcs.models import digest, now
 from matharcs.providers.base import BackendResult, BackendStatus
 from matharcs.storage.core import atomic_write, json_text
 
@@ -74,7 +74,20 @@ def resumed_input(backend, directory, session_id, prompt):
     return [*outputs, {"role": "user", "content": prompt}]
 
 
-def run_tools(backend, client, response, directory, deadline, cancelled, on_session):
+def steered(directory) -> set:
+    """Messages already delivered in this turn (steer.jsonl), by id."""
+    path = directory / "steer.jsonl"
+    lines = path.read_text().splitlines() if path.is_file() else []
+    return {json.loads(line)["id"] for line in lines if line.strip()}
+
+
+def record_steered(directory, identifiers, turn):
+    with (directory / "steer.jsonl").open("a", encoding="utf-8") as stream:
+        for identifier in identifiers:
+            stream.write(json.dumps({"id": identifier, "turn": turn, "at": now()}) + "\n")
+
+
+def run_tools(backend, client, response, directory, deadline, cancelled, on_session, steering=lambda: []):
     while True:
         result = backend._poll_response(client, response, directory, deadline, cancelled, on_session)
         if result.pending:
@@ -117,18 +130,30 @@ def run_tools(backend, client, response, directory, deadline, cancelled, on_sess
                             "output": json_text(output)})
         continuation = directory / "tool-continuations" / identifier
         request_path, response_path = continuation / "request.json", continuation / "response.json"
+        carried = continuation / "messages.json"
         if request_path.exists():
             if not response_path.exists():
                 return BackendResult(BackendStatus.FAILED, invoked=True, pending=True,
                                      error="Tool continuation creation outcome unknown; no automatic retry")
             response = json.loads(response_path.read_text())
         else:
+            # Messages a person sent this seat since the turn began go with the tool results.
+            done = steered(directory)
+            arriving = [message for message in steering() if message["id"] not in done]
             request = json.loads((directory / "request.json").read_text())
-            request.update(previous_response_id=identifier, input=outputs)
+            request.update(previous_response_id=identifier, input=outputs + [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": message["text"]}]}
+                for message in arriving])
+            if arriving:
+                atomic_write(carried, json_text([message["id"] for message in arriving]))
             atomic_write(request_path, json_text(request))
             response = backend._request(client, "POST", "responses", deadline, json=request)
             backend._response_id(response)
             atomic_write(response_path, json_text(response))
+        if carried.is_file():
+            # The provider accepted the request that carried them: they reached the agent.
+            done = steered(directory)
+            record_steered(directory, [i for i in json.loads(carried.read_text()) if i not in done], identifier)
         backend._save(directory, response)
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 import threading
 
-from matharcs.config import DEFAULT_AGENT, BackendConfig
+from matharcs.config import DEFAULT_AGENT, BackendConfig, load_config
 from matharcs.models import Workflow
 from matharcs.providers.chat import ChatBackend
 from matharcs.providers.codex import NativeWorkBackend
@@ -14,6 +14,8 @@ from matharcs.providers.pool import (
     AgentPool,
     AgentRoster,
     AgentRosterStore,
+    DefaultAgent,
+    apply_default,
     ensure_billing_allowed,
     resolve_backend,
     task_backends,
@@ -50,8 +52,11 @@ class AgentConnections:
 
     def public(self):
         config = self.service.config()
+        pool = self.pool(config)
         return {
-            "agents": self.pool(config).public(),
+            "agents": pool.public(),
+            # config.yaml's agent, taken out of the pool on the page; it can be put back.
+            "default_removed": pool.removed_default,
             "model_defaults": BackendConfig().model_dump(include={"model", "reasoning_effort"}),
             "providers": [{"id": name, "label": provider.label} for name, provider in config.model_providers.items()],
         }
@@ -68,13 +73,23 @@ class AgentConnections:
         if clash:
             raise ValueError(f"Already defined in config.yaml: {', '.join(clash)}")
         # Fail before writing if a named provider is missing or capabilities conflict.
-        resolved = AgentRoster(agents=[
-            agent.model_copy(update={"backend": resolve_backend(config, agent.backend)})
-            for agent in roster.agents
-        ])
         with self.lock:
+            resolved = AgentRoster(agents=[
+                agent.model_copy(update={"backend": resolve_backend(config, agent.backend)})
+                for agent in roster.agents
+            ], default=self.store.load().default)
             self.store.save(resolved)
             self._close_stale(self.pool(config))
+        return self.public()
+
+    def save_default(self, edits: DefaultAgent | None):
+        """Change the default agent's route in the browser, or (None) return to config.yaml."""
+        # Checked against config.yaml itself, not against the edits being replaced.
+        apply_default(load_config(self.service.store.root, self.service.config_path), edits)
+        with self.lock:
+            current = self.store.load()
+            self.store.save(AgentRoster(agents=current.agents, default=edits))
+            self._close_stale(self.pool())
         return self.public()
 
     def _key(self, backend: BackendConfig):

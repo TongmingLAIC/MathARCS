@@ -65,7 +65,7 @@ Codex CLI 登录互不影响）→ **新建任务** → 输入问题 → 选择�
 终端中的等价操作：
 
 ```bash
-matharcs agents login                                   # 登录默认智能体
+matharcs agents login                                   # 登录智能体 `default`（或：login <id>）
 matharcs agents test                                    # 每个智能体发一次最小请求，确认服务商接受
 matharcs solve --prompt "证明……" --agents default,default --budget-time 2h
 matharcs formalize --from-run run-xxxxxxxxxxxx          # 需要 Lean 4 和 bubblewrap，见文档

@@ -31,7 +31,7 @@ def validate_milestone(run: Run, data: dict) -> NativeCheckpoint:
 
 
 def answer_milestone(run: Run, text: str):
-    blocks = re.findall(r"(?ms)^```matharcs\s*\n(.*?)^```\s*$", text)
+    blocks = re.findall(r"(?ms)^```matharcs(?:[ \t][^\n]*)?\n(.*?)^```\s*$", text)
     if len(blocks) > 1:
         raise ValueError("Use at most one matharcs milestone block")
     if blocks and len(blocks[0].encode()) > MAX_MILESTONE_BYTES:

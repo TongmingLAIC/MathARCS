@@ -37,7 +37,8 @@ class SolveWorker(Model):
     slot_id: str | None = None
     session_id: str | None = None
     response_id: str | None = None
-    state: Literal["idle", "running", "completed", "interrupted"] = "idle"
+    # "limited": its account reached its usage limit; it sits out until the run is resumed.
+    state: Literal["idle", "running", "completed", "interrupted", "limited"] = "idle"
     turns: int = 0
 
 
@@ -75,6 +76,8 @@ class SolveTeam(Model):
     decision: str | None = None
     rounds: int = 0
     campaign: SolveCampaign = Field(default_factory=SolveCampaign)
+    # Messages a person sent one seat, and how each reached it (solve/messages.py).
+    operator_messages: list[dict] = Field(default_factory=list)
 
 
 class NativeSession(Model):

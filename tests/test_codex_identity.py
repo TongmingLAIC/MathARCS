@@ -2,10 +2,13 @@
 
 import os
 import stat
+import subprocess
 import tomllib
 
 import pytest
 
+from matharcs.config import BackendConfig
+from matharcs.providers.codex import NativeWorkBackend
 from matharcs.providers.identity import CodexIdentity
 
 
@@ -129,3 +132,65 @@ def test_each_workspace_has_its_own_empty_profile(tmp_path, personal_profile):
     assert second.home != first.home
     assert not (second.home / "auth.json").exists()
     assert first.environment()["CODEX_HOME"] != second.environment()["CODEX_HOME"]
+
+
+# What a repository around (or an author inside) a workspace could slip into an agent's brief.
+INHERITED = {
+    "AGENTS.md": "INHERITED-GUIDE\n",
+    ".agents/skills/inherited/SKILL.md": "---\nname: inherited\ndescription: INHERITED-SKILL\n---\nBody.\n",
+    ".codex/config.toml": 'developer_instructions = "INHERITED-CONFIGURATION"\n',
+    "runs/run-000000000000/workspace/AGENTS.md": "INHERITED-WORKSPACE-NOTE\n",
+}
+MARKERS = {"INHERITED-GUIDE", "INHERITED-SKILL", "INHERITED-CONFIGURATION", "INHERITED-WORKSPACE-NOTE"}
+UNINHERITED = {"project_root_markers": "[]", "project_doc_max_bytes": "0"}
+
+
+def overrides(command):
+    return dict(command[index + 1].split("=", 1) for index, part in enumerate(command) if part == "-c")
+
+
+@pytest.mark.parametrize("session", [None, "11111111-1111-4111-8111-111111111111"])
+@pytest.mark.parametrize("auth", ["chatgpt", "api_key"])
+def test_an_agent_is_launched_without_a_surrounding_repositorys_instructions(tmp_path, auth, session):
+    """MathARCS's prompt is the whole brief, in a new conversation and in a resumed one."""
+    backend = NativeWorkBackend(BackendConfig(codex_auth=auth), root=tmp_path)
+    backend.executable = "codex"
+    options = overrides(backend.native_command(tmp_path / "attempt", tmp_path / "workspace", session))
+    assert {name: options[name] for name in UNINHERITED} == UNINHERITED
+
+
+def test_installed_codex_inherits_nothing_from_a_surrounding_repository_offline(tmp_path, installed_codex):
+    """The setting names are Codex's own: one it renamed would be ignored without an error."""
+    if installed_codex is None:
+        pytest.skip("Optional offline check requires an installed official Codex CLI")
+    repository = tmp_path / "repository"
+    workspace = repository / "runs/run-000000000000/workspace"
+    (repository / ".git").mkdir(parents=True)
+    for path, text in INHERITED.items():
+        (repository / path).parent.mkdir(parents=True, exist_ok=True)
+        (repository / path).write_text(text)
+    backend = NativeWorkBackend(BackendConfig(), root=tmp_path)
+    backend.executable = installed_codex
+    home = backend.identity.prepare()
+    (home / "config.toml").write_text(f'[projects."{repository}"]\ntrust_level = "trusted"\n')
+    # Rendering the input list reads local files only: no credentials enter this process, and
+    # closed loopback proxies also prevent remote requests.
+    environment = {key: value for key, value in os.environ.items() if key in {"PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH"}}
+    environment.update(HOME=str(tmp_path / "user"), CODEX_HOME=str(home), CODEX_SQLITE_HOME=str(home),
+                       HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
+                       ALL_PROXY="http://127.0.0.1:9", NO_PROXY="")
+
+    def shown(*options):
+        result = subprocess.run([installed_codex, "debug", "prompt-input", *options, "THE-BRIEF"], cwd=workspace,
+                                env=environment, text=True, capture_output=True, timeout=60)
+        return result, {marker for marker in MARKERS if marker in result.stdout}
+
+    control, inherited = shown()
+    if control.returncode != 0:
+        pytest.skip("The installed Codex CLI cannot show its input list")
+    # Without MathARCS's settings Codex does pick up the repository's guide.
+    assert "INHERITED-GUIDE" in inherited
+    launched = overrides(backend.native_command(tmp_path / "attempt", workspace, None))
+    result, inherited = shown(*[part for name in UNINHERITED for part in ("-c", f"{name}={launched[name]}")])
+    assert result.returncode == 0 and "THE-BRIEF" in result.stdout, result.stderr
+    assert inherited == set()

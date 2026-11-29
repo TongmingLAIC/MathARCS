@@ -17,7 +17,12 @@ Formalize seats write and compile Lean files locally, so they must be Codex agen
 
 ## Where the pool is defined
 
-1. **`default`** — always present; it is the `backend` section of `config.yaml`.
+1. **`default`** — the agent the `backend` section of `config.yaml` defines, with the
+   workspace's first login (`.matharcs/codex-home`). It is an ordinary peer of the others: the
+   *Agent pool* page can edit it (type, model, reasoning effort, key settings, display name) or
+   remove it. Those changes are kept in `.matharcs/agents.json`, take precedence over the same
+   settings in `backend`, and can be undone with *Back to config.yaml's settings*; config.yaml
+   itself is never rewritten.
 2. **`agents:` in `config.yaml`** — declarative, good for sharing a setup.
 3. **`.matharcs/agents.json`** — what the browser's *Agent pool* page and `matharcs agents`
    edit. It cannot shadow an id from `config.yaml`.
@@ -55,11 +60,13 @@ solve:
   supervisor: api                       # optional dedicated supervisor
 ```
 
-or per run: `--agents default,default,codex-b --supervisor api`, or the seat steppers in the
-browser.
+or per run: `--agents default,default,codex-b --supervisor api`, or the copy steppers in the
+browser (up to 3 copies of one agent there). No agent is preferred: a task that names none (from config.yaml or the command line)
+uses the first agent in the pool, and the browser asks you to choose.
 
-- **A repeated id is several sessions of one account**, each with its own conversation and
-  workspace. You do not need a second account to run two researchers.
+- **A repeated id is several copies of one agent**: one account, a separate conversation and
+  workspace per copy, numbered automatically (`codex-b`, `codex-b-2`, …). Usage grows with the
+  copies. You do not need a second account to run two researchers.
 - **Different ids are different accounts or providers**, useful to spread usage limits or to
   compare models.
 - **Supervisor.** By default seat 1's agent supervises in a separate conversation, between
@@ -75,13 +82,17 @@ When a run is created, its seats are resolved from the pool and written into the
 
 - editing or removing a pool agent never changes a saved run;
 - resuming never moves a conversation to another account or model;
-- an authentication or quota failure pauses the run. Nothing rotates to another account.
+- a research seat whose account reaches its usage limit sits out the rest of the run (its
+  window and the team view say so, and the supervisor sees its signal) while the others go on;
+  the supervisor's limit, every seat's limit or an authentication failure pauses the run.
+  Resuming tries the limited seats again. Nothing rotates to another account.
 
 ## Logins and keys
 
 - Each ChatGPT login is stored **inside the workspace**: `.matharcs/codex-home` for `default`,
-  `.matharcs/codex-accounts/<namespace>` for the others. Your normal Codex CLI / IDE login is
-  never read, copied or changed.
+  `.matharcs/codex-accounts/<namespace>` for the others. MathARCS never reads, copies or
+  changes your normal Codex CLI / IDE login; what agents' own commands can read is described
+  under [Trust boundaries](architecture.md#trust-boundaries).
 - An agent signs in separately unless it shares a login: `--account <namespace>`
   (`codex_identity` in YAML) names another agent's, and `default` the workspace login.
 - API keys are read from the environment of the process that runs `matharcs`. Only the

@@ -145,18 +145,18 @@ class AccountRPC:
 
 
 def public_account(account):
+    """What an Agent pool card shows. The page answers only this computer (and its Windows
+    host under WSL), so the account's own address is shown in full; tokens stay in Codex."""
     if not isinstance(account, dict):
         return None
     kind = account.get("type")
     if kind not in {"chatgpt", "apiKey", "chatgptAuthTokens"}:
         kind = "other"
     email = account.get("email")
-    masked = None
-    if isinstance(email, str) and "@" in email:
-        local, domain = email.rsplit("@", 1)
-        masked = (local[:1] + "***@" + domain)[:200]
+    if not (isinstance(email, str) and "@" in email and len(email) <= 254):
+        email = None
     plan = account.get("planType")
-    return {"type": kind, "email": masked, "plan_type": plan[:50] if isinstance(plan, str) else None}
+    return {"type": kind, "email": email, "plan_type": plan[:50] if isinstance(plan, str) else None}
 
 
 class CodexAccount:

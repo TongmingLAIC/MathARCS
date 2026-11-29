@@ -794,7 +794,7 @@ def test_http_pool_seats_drive_and_resume_through_exact_original_routes(
         def status(self):
             checked_identities.append(self.profile)
             return {"available": True, "authenticated": True,
-                    "account": {"type": "chatgpt", "email": "t***@example.test"}}
+                    "account": {"type": "chatgpt", "email": "tester@example.test"}}
 
         def close(self):
             pass

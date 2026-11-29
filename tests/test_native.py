@@ -10,6 +10,7 @@ from uuid import UUID
 
 import pytest
 from agents import TeamBackend, fake_lean
+from fake_app_server import PREAMBLE
 
 from matharcs.config import BackendConfig, Config
 from matharcs.models import Level, Phase, Problem, State, Workflow
@@ -37,13 +38,13 @@ if args == ['--version']:
 elif args[-2:] == ['login', 'status']:
     print('Logged in using ChatGPT')
 elif '--help' in args:
-    print('--json --output-last-message --sandbox resume')
+    print('--json --output-last-message --sandbox resume --listen')
 else:
     behavior = os.environ.get('MATHARCS_NATIVE_FAKE', 'progress')
     prompt = sys.stdin.read()
     fields = dict(line.split(': ', 1) for line in prompt.splitlines()
                   if line.startswith(('run_id: ', 'task_id: ')))
-    session = args[-2] if 'resume' in args else str(uuid.uuid4())
+    session = args[-2] if 'resume' in args else os.environ.get('MATHARCS_FAKE_THREAD_ID') or str(uuid.uuid4())
     if behavior in ('wrong_session', 'search_wrong_session'):
         session = str(uuid.uuid4())
     sessions = Path(os.environ['CODEX_HOME']) / 'sessions'
@@ -190,7 +191,7 @@ def problem():
 @pytest.fixture
 def native_config(tmp_path, monkeypatch):
     executable = tmp_path / "native-codex"
-    executable.write_text(f"#!{sys.executable}\n" + FAKE_NATIVE)
+    executable.write_text(f"#!{sys.executable}\n" + PREAMBLE + FAKE_NATIVE)
     executable.chmod(0o755)
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "progress")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "fake-codex-home"))
@@ -210,6 +211,15 @@ def commands(store, run):
     return [json.loads(path.read_text()) for path in dict.fromkeys(paths) if path.is_file()]
 
 
+def threads(store, run):
+    """How each saved turn opened its Codex conversation: a new thread, or a resumed one."""
+    root = store.run_dir(run.id)
+    paths = [(root / entry["answer"]).with_name("thread.json") for entry in run.native.history]
+    if run.native.active_attempt:
+        paths.append(root / run.native.active_attempt / "thread.json")
+    return [json.loads(path.read_text()) for path in dict.fromkeys(paths) if path.is_file()]
+
+
 def turns(run, role):
     return [entry for entry in run.native.history if entry["role"] == role]
 
@@ -226,7 +236,7 @@ def test_native_defaults_pin_model_and_preserve_native_tools(tmp_path, auth):
     backend = NativeWorkBackend(config, root=tmp_path)
     backend.executable = "codex"
     cmd = backend.native_command(tmp_path, tmp_path / "workspace", None)
-    assert cmd[cmd.index("--model") + 1] == "gpt-6-astra"
+    assert 'model="gpt-6-astra"' in cmd and "app-server" in cmd
     assert 'model_reasoning_effort="max"' in cmd
     assert "--ephemeral" not in cmd and "--ignore-user-config" not in cmd
     assert "--output-schema" not in cmd and "mcp_servers={}" not in cmd
@@ -270,11 +280,10 @@ def test_native_resume_keeps_session_files_tools_and_usage(store, native_config)
     UUID(run.native.solver_session_id)
     first, second = commands(store, run)
     for command in (first, second):
-        assert command[command.index("--model") + 1] == "gpt-6-astra"
-        assert 'model_reasoning_effort="max"' in command
-    assert "resume" not in first
-    assert "resume" in second and second[-2] == run.native.solver_session_id
-    assert "--last" not in second
+        assert 'model="gpt-6-astra"' in command and 'model_reasoning_effort="max"' in command
+    opened, continued = threads(store, run)
+    assert opened["method"] == "thread/start"
+    assert continued == {"method": "thread/resume", "thread_id": run.native.solver_session_id}
     assert (store.run_dir(run.id) / "workspace/fake-call-count").read_text() == "2"
     assert run.usage.input_tokens == 38 and run.usage.output_tokens == 14
     assert run.native.history[-1]["runtime"]["tools_observed"] == ["command_execution"]
@@ -320,7 +329,7 @@ def test_review_needing_work_returns_to_the_same_worker_session_with_a_separate_
     worker = run.native.solve_team.workers["primary"]
     assert worker.session_id == research[0]["session_id"] and worker.turns == 2
     assert run.native.solve_team.supervisor_session_id == supervision[0]["session_id"]
-    assert "resume" in commands(store, run)[3] and commands(store, run)[3][-2] == worker.session_id
+    assert threads(store, run)[3] == {"method": "thread/resume", "thread_id": worker.session_id}
     for entry in supervision[1:]:
         prompt = prompt_of(store, run, entry)
         # The supervisor reads the exact candidate from its own files, not a pasted answer.
@@ -443,7 +452,7 @@ def test_interrupted_turn_preserves_all_visible_work_without_accepting_a_result(
     assert "research-history/" in prompt
     history = (store.run_dir(run.id) / "workspace/research-history" / f"{entry['task_id']}.md").read_text()
     assert "First complete lemma." in history and "Second complete derivation." in history
-    assert "resume" in commands(store, resumed)[-1]
+    assert threads(store, resumed)[-1]["method"] == "thread/resume"
 
 
 def test_completed_native_research_can_be_extended_in_same_session(
@@ -457,7 +466,7 @@ def test_completed_native_research_can_be_extended_in_same_session(
     resumed = engine.resume(run.id, message="Investigate a generalization")
     assert resumed.state == State.COMPLETED and resumed.iteration == 2
     assert resumed.native.solver_session_id == session
-    assert "resume" in commands(store, resumed)[-1]
+    assert threads(store, resumed)[-1] == {"method": "thread/resume", "thread_id": session}
     assert "Investigate a generalization" in prompt_of(store, resumed, resumed.native.history[-1])
 
 

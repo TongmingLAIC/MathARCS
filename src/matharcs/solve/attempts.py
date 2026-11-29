@@ -20,6 +20,7 @@ from matharcs.providers.codex import NativeWorkBackend
 from matharcs.runtime.milestones import read_milestone
 from matharcs.runtime.prompts import milestone_schema
 from matharcs.runtime.resources import formal_admission
+from matharcs.solve import messages
 from matharcs.solve.board import Message
 from matharcs.solve.bulletin.contracts import BoardEvent
 from matharcs.solve.contracts import Supervision
@@ -168,8 +169,12 @@ class SolveAttempts:
                 directory / "session.json", json_text({"id": value})
             ),
         }
+        if getattr(backend, "capabilities", dict)().get("steering"):
+            kwargs["steering"] = messages.arriving(
+                self.store.run_dir(run.id), attempt["worker_id"], attempt.get("inbox_offset", 0))
         try:
             if recover:
+                kwargs.pop("steering", None)
                 result = backend.recover_native(directory, timeout, **kwargs)
             else:
                 result = backend.invoke_native(

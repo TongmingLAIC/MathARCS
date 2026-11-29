@@ -105,7 +105,7 @@ class Supervision(Model):
 
 
 def parse_supervision(text, run, attempt, config):
-    blocks = re.findall(r"(?ms)^```solve-supervision\s*\n(.*?)^```\s*$", text)
+    blocks = re.findall(r"(?ms)^```solve-supervision(?:[ \t][^\n]*)?\n(.*?)^```\s*$", text)
     if len(blocks) != 1 or len(blocks[0].encode()) > 500_000:
         raise ValueError("Return one solve-supervision block of at most 500 KB")
     value = Supervision.model_validate_json(blocks[0])

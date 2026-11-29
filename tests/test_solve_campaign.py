@@ -681,30 +681,47 @@ def test_supervisor_cannot_silently_skip_queued_theorems(store):
     assert not run.native.solve_team.campaign.candidate_reviews
 
 
-def test_quota_failure_preserves_peer_checkpoint_without_account_fallback(store):
-    barrier = threading.Barrier(2)
-
+def test_a_quota_failure_lets_the_peer_finish_without_account_fallback(store):
     class Limited(CampaignBackend):
         def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
-            if "global supervision" not in prompt:
-                barrier.wait(timeout=5)
-                if workspace.name == "workspace":
-                    return BackendResult(BackendStatus.RATE_LIMITED, invoked=True,
-                                         error="Scripted quota exhausted", usage={"input_tokens": 1, "output_tokens": 1})
-                deadline = time.monotonic() + 5
-                while not kwargs["cancelled"]() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                assert kwargs["cancelled"]()
+            if "global supervision" not in prompt and workspace.name == "workspace":
+                kwargs["on_session"]("session-primary")
+                return BackendResult(BackendStatus.RATE_LIMITED, invoked=True,
+                                     error="Scripted quota exhausted", usage={"input_tokens": 1, "output_tokens": 1})
             return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
 
-    backend = Limited(agents=2, complete=False)
+    backend = Limited(agents=2)
     engine, created = setup(store, backend, parallel=2)
     run = engine.drive(created.id)
-    assert run.state == State.RATE_LIMITED, run.last_error
-    assert run.last_error == "Agent default: Scripted quota exhausted"
-    assert len(run.candidates) == 1 and run.candidates[-1].level == Level.CLAIMED
-    assert len(run.native.history) == run.usage.measured_calls == 3
+    assert run.state == State.COMPLETED, run.last_error
+    # Every candidate is the peer's own: nothing of the limited seat's moved to it.
+    assert run.candidates and all(c.level in (Level.CLAIMED, Level.TEAM_ACCEPTED) for c in run.candidates)
+    assert [call["author"] for call in backend.calls].count("primary") == 0  # its turn never reached a model
+    assert run.native.solve_team.workers["primary"].state == "limited"
     assert not run.native.solve_team.active_attempts
+
+
+def test_when_every_seat_is_limited_the_team_pauses_and_a_resume_tries_them_again(store):
+    class Limited(CampaignBackend):
+        limited = True
+
+        def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
+            if "global supervision" not in prompt and self.limited:
+                kwargs["on_session"]("session-" + ("primary" if workspace.name == "workspace" else workspace.name))
+                return BackendResult(BackendStatus.RATE_LIMITED, invoked=True, error="Scripted quota exhausted")
+            return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
+
+    backend = Limited(agents=2)
+    engine, created = setup(store, backend, parallel=2)
+    run = engine.drive(created.id)
+    # Stopped before another supervision call: nothing could progress.
+    assert run.state == State.RATE_LIMITED and "Scripted quota exhausted" in run.last_error
+    assert [call["author"] for call in backend.calls] == ["supervisor"]
+    assert {w.state for w in run.native.solve_team.workers.values()} == {"limited"}
+    backend.limited = False  # the accounts have recovered
+    resumed = engine.resume(run.id)
+    assert resumed.state == State.COMPLETED, resumed.last_error
+    assert {"primary"} <= {call["author"] for call in backend.calls}
 
 
 def test_each_worker_finds_its_earlier_answers_in_its_own_workspace(store):
@@ -733,8 +750,26 @@ def test_each_worker_finds_its_earlier_answers_in_its_own_workspace(store):
     assert later and all("research-history/" in call["prompt"] for call in later)
 
 
+def test_peers_answers_reach_a_worker_through_the_board_not_through_another_workspace(store):
+    backend = CampaignBackend(agents=2)
+    engine, created = setup(store, backend, parallel=2)
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED, run.last_error
+    answers = {item["worker_id"]: (store.run_dir(run.id) / item["answer"]).read_text()
+               for item in run.native.history if item["role"] == "research"}
+    workspaces = {call["workspace"] for call in backend.calls}
+    assert len(answers) == 2 and len(workspaces) == 3  # two workers and the supervisor, one directory each
+    board = SolveBoard(store, run.id)
+    for workspace in workspaces:
+        board.project(workspace)  # As the controller does before every turn.
+        materials = {path.read_text() for path in (workspace / "bulletin/materials").glob("*.txt")}
+        assert set(answers.values()) <= materials
+    # No prompt sends an agent out of its own workspace.
+    assert not [call["author"] for call in backend.calls if "../" in call["prompt"]]
+
+
 def test_a_paused_team_is_named_after_its_real_cause_not_the_first_peer_to_return(store):
-    """One worker is cut short, then its peer hits the quota: state and reason must agree."""
+    """One worker is cut short, then its peer reaches its quota: state and reason must agree."""
     barrier = threading.Barrier(2)
 
     class Mixed(CampaignBackend):
@@ -754,9 +789,9 @@ def test_a_paused_team_is_named_after_its_real_cause_not_the_first_peer_to_retur
 
     engine, created = setup(store, Mixed(agents=2), parallel=2)
     run = engine.drive(created.id)
+    # The interruption is what stopped the team; the peer that reached its quota only sat out.
     assert (run.state, run.last_error, run.stop_reason) == (
-        State.RATE_LIMITED, "Agent default (seat default-2): Scripted quota exhausted",
-        "Agent default (seat default-2): Scripted quota exhausted")
+        State.PAUSED, "Agent default: Scripted turn cut short", "Agent default: Scripted turn cut short")
     assert [entry["status"] for entry in run.native.history] == ["COMPLETED", "INTERRUPTED", "RATE_LIMITED"]
 
 
@@ -949,3 +984,16 @@ def test_resume_resolves_legacy_unsubmitted_call_without_charging_or_repausing(s
     assert resumed.iteration == resumed.usage.measured_calls == len(backend.calls)
     assert resumed.usage.unknown_calls == 0
     assert not resumed.native.solve_team.active_attempts
+
+
+def test_a_supervision_block_opened_in_the_prompts_own_words_does_not_pause_the_run(store):
+    # The prompt asks for "one fenced ```solve-supervision JSON block"; a real model opened it
+    # with exactly that line, and the run paused on a block it had in fact returned.
+    class Worded(CampaignBackend):
+        def invoke_native(self, prompt, *args, **kwargs):
+            result = super().invoke_native(prompt, *args, **kwargs)
+            return replace(result, text=result.text.replace("```solve-supervision\n", "```solve-supervision JSON\n"))
+
+    engine, run = setup(store, Worded())
+    finished = engine.drive(run.id)
+    assert finished.state == State.COMPLETED, finished.last_error

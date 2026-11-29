@@ -9,9 +9,10 @@ from typing import Annotated
 import typer
 from pydantic import ValidationError
 
-from matharcs.config import duration_minutes, load_config
+from matharcs.config import duration_minutes
 from matharcs.models import Level, Run, State, Workflow, validation_summary
 from matharcs.providers.network import apply_network_environment
+from matharcs.providers.pool import workspace_config
 from matharcs.runtime.orchestrator import Orchestrator, problem_from_text
 from matharcs.storage.core import Store
 
@@ -72,7 +73,7 @@ def friendly(function):
 def resources(ctx):
     root = ctx.obj["root"]
     apply_network_environment(root)
-    return Store(root), load_config(root, ctx.obj["config"])
+    return Store(root), workspace_config(root, ctx.obj["config"])
 
 
 def seats(value: str | None) -> list[str] | None:

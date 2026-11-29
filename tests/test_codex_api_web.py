@@ -32,7 +32,7 @@ with open(os.environ['API_PROBE_LOG'], 'a') as file:
 if sys.argv[1:] == ['--version']:
     print('codex-cli local-test')
 elif '--help' in sys.argv:
-    print('--json --output-last-message --sandbox')
+    print('--json --output-last-message --sandbox --listen')
 else:
     raise SystemExit('No login, account RPC or model calls are allowed in this test')
 ''')
@@ -93,7 +93,9 @@ def test_main_codex_api_agent_and_readiness_skip_subscription(api_web):
     assert len(launches) == 1
     probes = [json.loads(line) for line in (service.store.root / "probe.jsonl").read_text().splitlines()]
     assert probes and all(not probe["has_key"] for probe in probes)
-    assert all("login" not in probe["args"] and "app-server" not in probe["args"] for probe in probes)
+    # Only the CLI's help is read; no login and no account RPC process is started.
+    assert all("login" not in probe["args"] for probe in probes)
+    assert all("app-server" not in probe["args"] or "--help" in probe["args"] for probe in probes)
 
 
 @pytest.mark.parametrize("pool", [False, True])
@@ -187,7 +189,9 @@ def test_codex_api_pool_key_readiness_and_mixed_subscription_preflight(api_web):
     assert len(launches) == 1
     probes = [json.loads(line) for line in (service.store.root / "probe.jsonl").read_text().splitlines()]
     assert probes and all(not probe["has_key"] for probe in probes)
-    assert all("login" not in probe["args"] and "app-server" not in probe["args"] for probe in probes)
+    # Only the CLI's help is read; no login and no account RPC process is started.
+    assert all("login" not in probe["args"] for probe in probes)
+    assert all("app-server" not in probe["args"] or "--help" in probe["args"] for probe in probes)
 
 
 @pytest.mark.parametrize("action", [None, "login", "switch", "logout", "cancel"])

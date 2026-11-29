@@ -156,9 +156,18 @@ def test_every_view_renders_real_runs_without_errors(browser, workspace, languag
     assert view.locator("img[src='x']").count() == 0
     assert view.locator("#start").is_disabled()  # nothing typed yet
     view.fill("textarea.math", "Prove that 1 + 1 = 2.")
-    assert view.locator("#start").is_enabled()
-    view.locator(".seat").first.locator(".stepper button").last.click()
+    # No agent is preselected: the task waits until a seat is chosen.
+    assert view.locator("#start").is_disabled() and view.locator(".seat.on").count() == 0
+    plus = view.locator(".seat").first.locator(".stepper button").last
+    plus.click()
+    plus.click()
     assert view.locator(".seat").first.locator("output").inner_text() == "2"
+    plus.click()  # at most three copies of one agent from the browser
+    assert view.locator(".seat").first.locator("output").inner_text() == "3" and plus.is_disabled()
+    view.locator(".seat").first.locator(".stepper button").first.click()
+    # Copies of one agent are listed as the server will number them.
+    assert [view.locator(".seat-names .chip").nth(index).inner_text() for index in range(2)] == ["default", "default #2"]
+    assert view.locator("#start").is_enabled()
     assert view.locator("textarea.math").input_value() == "Prove that 1 + 1 = 2."  # the draft survived the re-render
 
     view.goto(f"{base}/#/runs/{workspace['solved'].id}")
@@ -205,8 +214,8 @@ def test_agent_form_can_share_the_workspace_login(browser, workspace):
     view.goto(workspace["base"] + "/#/pool")
     view.wait_for_selector(".agent-card")
     view.locator(".page-head button.btn.primary").click()
-    form = view.locator("div.card", has=view.locator("input[placeholder='codex-b']"))
-    form.locator("input[placeholder='codex-b']").fill("deep")
+    form = view.locator("div.card", has=view.locator("input[data-field='pool-id']"))
+    form.locator("input[data-field='pool-id']").fill("deep")
     form.locator("select").nth(1).select_option("default")
     form.locator("button.btn.primary").click()
     view.locator(".agent-card").nth(2).wait_for()  # The page's CSP forbids evaluated strings.
@@ -216,7 +225,7 @@ def test_agent_form_can_share_the_workspace_login(browser, workspace):
     # Editing shows the saved choice instead of silently resetting it.
     view.locator(".agent-card", has_text="deep").locator(
         "button.btn.sm:not(.primary):not(.ghost):not(.danger)").click()
-    assert view.locator("div.card", has=view.locator("input[placeholder='codex-b']")).locator(
+    assert view.locator("div.card", has=view.locator("input[data-field='pool-id']")).locator(
         "select").nth(1).input_value() == "default"
     assert not problems, problems
     view.close()
@@ -250,7 +259,7 @@ def test_a_timed_out_sign_in_check_reads_as_unknown_and_is_asked_again(browser, 
     timeout = {"available": False, "authenticated": False, "account": None, "login": None,
                "error_code": "ACCOUNT_TIMEOUT", "error": "Codex account request timed out; sign-in status could not be confirmed."}
     signed_in = {"available": True, "authenticated": True, "login": None, "error": None,
-                 "account": {"type": "chatgpt", "email": "r***@example.org", "plan_type": "pro"}}
+                 "account": {"type": "chatgpt", "email": "researcher@example.org", "plan_type": "pro"}}
     answers = [timeout, signed_in]
     monkeypatch.setattr(workspace["server"].agents, "operate",
                         lambda backend, action="status", **kwargs: answers.pop(0) if len(answers) > 1 else answers[0])
@@ -267,4 +276,199 @@ def test_a_timed_out_sign_in_check_reads_as_unknown_and_is_asked_again(browser, 
     view.goto(workspace["base"] + "/#/pool")
     card.get_by_text("Signed in").wait_for()
     assert card.get_by_text("not confirmed").count() == 0
+    view.close()
+
+
+def test_the_pool_is_grouped_by_kind_and_shows_the_full_account_address(browser, workspace, monkeypatch):
+    signed_in = {"available": True, "authenticated": True, "login": None, "error": None,
+                 "account": {"type": "chatgpt", "email": "researcher@example.org", "plan_type": "pro"}}
+    monkeypatch.setattr(workspace["server"].agents, "operate", lambda backend, action="status", **kwargs: signed_in)
+    view = browser.new_page(viewport={"width": 1280, "height": 900})
+    view.add_init_script("localStorage.setItem('matharcs.lang', 'en')")
+    view.goto(workspace["base"] + "/#/pool")
+    codex, responses = view.locator(".pool-group[data-kind='codex']"), view.locator(".pool-group[data-kind='responses']")
+    codex.locator(".email").wait_for()
+    # One section per kind present, in a fixed order; each card sits in its own kind's section.
+    groups = view.locator(".pool-group")
+    assert [groups.nth(index).get_attribute("data-kind") for index in range(groups.count())] == ["codex", "responses"]
+    assert codex.locator(".agent-card").count() == 1 and codex.locator(".agent-card .name").inner_text() == "default"
+    assert responses.locator(".agent-card").count() == 1 and responses.locator(".email").count() == 0
+    # The signed-in account is shown in full, never masked.
+    assert codex.locator(".email").inner_text() == "researcher@example.org"
+    assert "***" not in view.locator("#view").inner_text()
+    view.close()
+
+
+def live_turn(store, run):
+    """A turn in progress for the primary seat, recorded as a running campaign records it."""
+    live = store.run_dir(run.id) / "tasks" / "task-live" / "attempt-live"
+    live.mkdir(parents=True)
+    (live / "prompt.md").write_text("Prove it.")
+    saved = store.load(run.id)
+    saved.native.solve_team.active_attempts.append({
+        "task_id": "task-live", "worker_id": "primary", "group": "g", "workspace": "workspace",
+        "directory": "tasks/task-live/attempt-live", "role": "research", "mode": "codex", "started_at": saved.updated_at})
+    store.save(saved, "test_live_turn")
+    return live
+
+
+def test_a_seat_window_follows_a_live_turn_and_shows_its_workspace_as_text(browser, workspace):
+    run, store = workspace["solved"], workspace["server"].service.store
+    run_dir = store.run_dir(run.id)
+    (run_dir / "workspace" / "notes.md").write_text("<img src=x onerror=alert(1)> lemma")
+    (run_dir / "workspace" / "key").symlink_to(store.root / "config.yaml")
+    log = live_turn(store, run) / "codex.events.jsonl"
+    log.write_text(json.dumps({"type": "item.completed", "item": {
+        "id": "m1", "type": "agent_message", "text": "First <b>finding</b>"}}) + "\n")
+
+    view = browser.new_page(viewport={"width": 1440, "height": 900})
+    problems = []
+    view.on("console", lambda message: problems.append(message.text) if message.type == "error" else None)
+    view.on("pageerror", lambda error: problems.append(str(error)))
+    view.add_init_script("localStorage.setItem('matharcs.lang', 'en')")
+    base = workspace["base"]
+    view.goto(f"{base}/#/runs/{run.id}")
+    view.locator(".tabs button").nth(1).click()
+    link = view.locator("a.btn.sm", has_text="Open window").first
+    assert link.get_attribute("target") == "_blank" and link.get_attribute("href") == f"#/runs/{run.id}/agents/primary"
+
+    view.goto(f"{base}/#/runs/{run.id}/agents/primary")
+    view.locator(".aw-message", has_text="First <b>finding</b>").wait_for()
+    assert view.locator(".aw-message b").count() == 0 and view.locator(".sidebar").is_hidden()
+    # A line written while the window is open appears without a reload.
+    with log.open("a") as stream:
+        stream.write(json.dumps({"type": "item.completed", "item": {
+            "id": "c1", "type": "command_execution", "command": "lake build", "aggregated_output": "Build completed",
+            "exit_code": 0, "status": "completed"}}) + "\n")
+    view.locator(".aw-command", has_text="lake build").wait_for(timeout=15000)
+    # Files open read-only, as text; a symbolic link is named, never followed.
+    view.locator(".aw-tree-row .aw-name", has_text="notes.md").click()
+    view.locator(".aw-lines").wait_for()
+    assert view.locator(".aw-lines").inner_text() == "<img src=x onerror=alert(1)> lemma"
+    assert view.locator("img[src='x']").count() == 0
+    view.locator(".aw-tree-row .aw-name", has_text="key ↪").click()
+    view.get_by_text("Links are never followed").wait_for()
+    assert not problems, problems
+    view.close()
+
+
+def test_a_message_from_the_window_reaches_the_running_turn_and_streams_back(browser, workspace):
+    run, store = workspace["solved"], workspace["server"].service.store
+    live = live_turn(store, run)
+    (live / "codex.events.jsonl").write_text("")
+    view = browser.new_page(viewport={"width": 1440, "height": 900})
+    problems = []
+    view.on("console", lambda message: problems.append(message.text) if message.type == "error" else None)
+    view.on("pageerror", lambda error: problems.append(str(error)))
+    view.add_init_script("localStorage.setItem('matharcs.lang', 'en')")
+    view.goto(f"{workspace['base']}/#/runs/{run.id}/agents/primary")
+    view.locator(".aw-turn.open").wait_for()
+    view.locator("textarea.aw-draft").fill("Try <i>induction</i> on n.")
+    view.locator("textarea.aw-draft").press("Control+Enter")
+    sent = view.locator(".aw-sent", has_text="Try <i>induction</i> on n.")
+    sent.get_by_text("Waiting").wait_for()
+    assert view.locator("textarea.aw-draft").input_value() == "" and view.locator(".aw-sent i").count() == 0
+    message = json.loads((store.run_dir(run.id) / "operator-messages.jsonl").read_text())
+    assert (message["seat"], message["text"]) == ("primary", "Try <i>induction</i> on n.")
+    # The transport confirms it once Codex shows it in the conversation, mid-turn.
+    (live / "steer.jsonl").write_text(json.dumps({"id": message["id"], "turn": "t", "at": message["at"]}) + "\n")
+    with (live / "codex.events.jsonl").open("a") as stream:
+        stream.write(json.dumps({"type": "item.completed", "item": {
+            "id": "u1", "type": "user_message", "client_id": message["id"], "text": message["text"]}}) + "\n")
+    view.locator(".aw-user", has_text="Try <i>induction</i> on n.").wait_for(timeout=15000)
+    sent.get_by_text("Steered into turn", exact=False).wait_for(timeout=15000)
+    # Text streams in as a draft and is replaced by the completed message.
+    (live / "codex.live.jsonl").write_text(json.dumps({"id": "m2", "kind": "message", "text": "Partial ans"}) + "\n")
+    view.locator(".aw-message", has_text="Partial ans").wait_for(timeout=15000)
+    with (live / "codex.events.jsonl").open("a") as stream:
+        stream.write(json.dumps({"type": "item.completed", "item": {
+            "id": "m2", "type": "agent_message", "text": "Partial answer, now complete."}}) + "\n")
+    view.locator(".aw-message", has_text="Partial answer, now complete.").wait_for(timeout=15000)
+    assert view.locator(".aw-message").count() == 1
+    assert not problems, problems
+    view.close()
+
+
+def test_any_agent_name_is_accepted_and_models_and_efforts_are_picked_or_typed(browser, workspace):
+    view = browser.new_page(viewport={"width": 1280, "height": 900})
+    problems = []
+    view.on("console", lambda message: problems.append(message.text) if message.type == "error" else None)
+    view.on("pageerror", lambda error: problems.append(str(error)))
+    view.add_init_script("localStorage.setItem('matharcs.lang', 'en')")
+    view.goto(workspace["base"] + "/#/pool")
+    view.wait_for_selector(".agent-card")
+    view.locator(".page-head button.btn.primary").click()
+    form = view.locator("div.card", has=view.locator("input[data-field='pool-id']"))
+    # A name that is not a plain ID is kept as the display name and given a derived ID.
+    form.locator("input[data-field='pool-id']").fill("GPT 5.5 主力")
+    form.get_by_text("Saved as ID “gpt-5-5”", exact=False).wait_for()
+    # The ▾ opens every common choice, whatever is typed; a click fills the field.
+    form.locator("button[data-combo='model']").click()
+    options = form.locator(".combo-option")
+    names = [options.nth(index).locator("span").first.inner_text() for index in range(options.count())]
+    assert names[0] == "Use the default" and "gpt-6-astra" in names and "gpt-5.5" in names and "scripted-model" in names
+    options.nth(names.index("gpt-6-astra")).click()
+    assert form.locator("input[data-field='pool-model']").input_value() == "gpt-6-astra"
+    assert form.locator(".combo-list").count() == 0
+    form.locator("button[data-combo='effort']").click()
+    choices = form.locator(".combo-option")
+    efforts = [choices.nth(index).locator("span").first.inner_text() for index in range(choices.count())]
+    assert {"low", "max", "ultra"} <= set(efforts)
+    choices.nth(efforts.index("max")).click()
+    assert form.locator("input[data-field='pool-effort']").input_value() == "max"
+    # Any other value can be typed.
+    form.locator("input[data-field='pool-model']").fill("my-own-model")
+    form.locator("button.btn.primary").click()
+    view.locator(".agent-card", has_text="GPT 5.5 主力").wait_for()
+    listed = {agent["id"]: agent for agent in httpx.get(workspace["base"] + "/api/agents").json()["agents"]}
+    saved = listed["gpt-5-5"]
+    assert (saved["label"], saved["model"], saved["reasoning_effort"]) == ("GPT 5.5 主力", "my-own-model", "max")
+    assert not problems, problems
+    view.close()
+
+
+def test_default_is_a_peer_that_is_edited_removed_and_put_back_like_any_agent(browser, workspace):
+    view = browser.new_page(viewport={"width": 1280, "height": 900})
+    problems = []
+    view.on("console", lambda message: problems.append(message.text) if message.type == "error" else None)
+    view.on("pageerror", lambda error: problems.append(str(error)))
+    view.on("dialog", lambda dialog: dialog.accept())
+    view.add_init_script("localStorage.setItem('matharcs.lang', 'en')")
+    base = workspace["base"]
+
+    def listed():
+        return {agent["id"]: agent for agent in httpx.get(base + "/api/agents").json()["agents"]}
+
+    view.goto(base + "/#/pool")
+    card = view.locator(".agent-card", has=view.locator(".name", has_text="default")).first
+    card.wait_for()
+    # Nothing marks it apart: the same badge and the same actions as any other agent.
+    assert card.get_by_role("button", name="Remove").count() == 1 and card.get_by_text("built-in").count() == 0
+    card.get_by_role("button", name="Edit").click()
+    form = view.locator("div.card", has=view.locator("h2", has_text="Edit default"))
+    assert form.locator("input[data-field='pool-id']").is_disabled()
+    form.get_by_text("Its own login (namespace default)").wait_for()
+    form.locator("button[data-combo='model']").click()
+    options = form.locator(".combo-option")
+    names = [options.nth(index).locator("span").first.inner_text() for index in range(options.count())]
+    # A model Codex does not list for a ChatGPT sign-in says so before it fails a task.
+    assert "not offered to Codex with ChatGPT sign-in" in options.nth(names.index("gpt-6.2-sol")).inner_text()
+    assert "not offered" not in options.nth(names.index("scripted-model")).inner_text()
+    options.nth(names.index("scripted-model")).click()
+    form.locator("input[data-field='pool-label']").fill("Main")
+    form.locator("button.btn.primary").click()
+    view.locator(".agent-card", has=view.locator(".name", has_text="Main")).wait_for()
+    assert (listed()["default"]["model"], listed()["default"]["customized"]) == ("scripted-model", True)
+    view.locator(".agent-card", has=view.locator(".name", has_text="Main")).get_by_role("button", name="Edit").click()
+    view.get_by_role("button", name="Back to config.yaml's settings").click()
+    view.locator(".agent-card", has=view.locator(".name", has_text="default")).first.wait_for()
+    assert not listed()["default"]["customized"] and listed()["default"]["model"] != "scripted-model"
+    # Removed like any agent; config.yaml's agent can be put back.
+    view.locator(".agent-card", has=view.locator(".name", has_text="default")).first.get_by_role("button", name="Remove").click()
+    view.get_by_role("button", name="Put it back").wait_for()
+    assert "default" not in listed()
+    view.get_by_role("button", name="Put it back").click()
+    view.locator(".agent-card", has=view.locator(".name", has_text="default")).first.wait_for()
+    assert "default" in listed()
+    assert not problems, problems
     view.close()

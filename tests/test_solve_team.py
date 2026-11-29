@@ -469,28 +469,25 @@ def test_user_stop_joins_all_researchers_and_records_their_usage(store):
     assert len(by(backend, "supervisor")) == 1
 
 
-def test_rate_limit_cancels_remaining_workers_and_keeps_the_rate_limit_reason(store):
-    barrier = threading.Barrier(2)
-
+def test_a_seat_at_its_usage_limit_sits_out_while_its_peer_finishes(store):
     class LimitedBackend(TeamBackend):
         def invoke_native(self, prompt, directory, workspace, timeout, **kwargs):
-            if supervising(prompt):
-                return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
-            barrier.wait(timeout=5)
-            if workspace.name == "workspace":
+            if not supervising(prompt) and workspace.name == "workspace":
+                kwargs["on_session"]("session-primary")
                 return BackendResult(BackendStatus.RATE_LIMITED, invoked=True, error="429 fixture")
-            limit = time.monotonic() + 5
-            while not kwargs["cancelled"]() and time.monotonic() < limit:
-                time.sleep(0.01)
-            assert kwargs["cancelled"](), "Sibling failure must cancel outstanding work"
-            return BackendResult(BackendStatus.INTERRUPTED, invoked=True)
+            return super().invoke_native(prompt, directory, workspace, timeout, **kwargs)
 
     engine, created = setup(store, LimitedBackend())
     run = engine.drive(created.id)
-    # The reason names the agent whose provider refused, not only what it said.
-    assert run.state == State.RATE_LIMITED and run.last_error == "Agent default: 429 fixture"
-    assert run.usage.unknown_calls == 2 and run.iteration == 3
-    assert not run.native.solve_team.active_attempts
+    # Only the supervisor's limit, or every seat's, stops a team: the peer's result is reviewed.
+    assert run.state == State.COMPLETED and run.last_error is None, run.last_error
+    primary = run.native.solve_team.workers["primary"]
+    assert primary.state == "limited" and primary.turns == 1  # it sits out; it is not retried
+    statuses = [(entry["worker_id"], entry["status"]) for entry in research(run)]
+    assert statuses.count(("primary", "RATE_LIMITED")) == 1
+    assert any(worker != "primary" and status == "COMPLETED" for worker, status in statuses)
+    limited = next(s for s in run.native.solve_team.campaign.signals if s["worker_id"] == "primary")
+    assert limited["status"] == "unsolved" and "429 fixture" in limited["summary"]  # what the supervisor sees
 
 
 @pytest.mark.parametrize("mode", ["codex", "chat"])

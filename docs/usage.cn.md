@@ -127,7 +127,8 @@ runs/run-xxxxxxxxxxxx/
   config.yaml               冻结的配置，包含已固定的席位
   metadata.json  checkpoints/  events.jsonl  metrics.json  usage.json
   candidates/               每一个提交的版本，不可变
-  tasks/<task>/<attempt>/   提示词、回答、可见进展、原始事件、回执
+  tasks/<task>/<attempt>/   提示词、回答、可见进展、原始事件、逐字输出、回执
+  operator-messages.jsonl   从席位窗口发出的消息；送达情况记在检查点里
   workspace/                第一位工作者的工作区（其中 bulletin/ 是证明板视图）
   solve-workspaces/<id>/    其它工作者及主管的工作区
   solve-board/materials/    发布到证明板时被冻结的文件

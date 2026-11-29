@@ -133,6 +133,24 @@ Nothing is built or downloaded by the check, and these libraries are trusted. Fo
 told the same command and search path, so their own builds match the controller's. Importing
 Mathlib needs several GB of RAM per process; see [Configuration](configuration.md#lean-and-memory).
 
+## Seat windows
+
+In a Solve or Formalize run, **Team & board → Open window** shows one seat, or the supervisor,
+in its own browser tab, much as if you were running Codex yourself:
+
+- its **workspace** as a read-only file tree and viewer (a symbolic link is named, never followed);
+- its **turns** as they happen: the controller's prompt, reasoning summaries, commands and their
+  output, file changes, searches and messages, streamed while a turn runs;
+- a **message box**. While a Codex seat works, your message joins the running turn after its
+  current step (Codex's own steering; nothing is interrupted). A Responses API seat receives it
+  with its next tool results. An idle seat finds it in the prompt of its next turn. If the run
+  is not running, the message waits until it is resumed.
+
+Every message is recorded with the turn that received it and how. A run whose agents received
+any says so beside its outcome, in its record and in the evidence statement of any manuscript
+written from it: its results were not produced without human input. A message never raises an
+evidence level.
+
 ## Find
 
 An assistant searches problem lists and the literature and returns a ranked shortlist. For

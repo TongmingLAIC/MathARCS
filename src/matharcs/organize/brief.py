@@ -59,8 +59,10 @@ def snapshot(run, relation: str, accepted_id: str | None) -> dict:
             }
         candidates.append(entry)
     source = run.formal_source
+    human = sum(bool(message.get("delivered")) for message in run.native.solve_team.operator_messages)
     return {
         "run_id": run.id, "workflow": run.workflow.value, "relation": relation,
+        **({"human_messages": human} if human else {}),
         "outcome": run.outcome or run.stop_reason, "accepted_candidate_id": accepted_id,
         "candidates": candidates,
         "informal_source": None if source is None else {
@@ -86,6 +88,10 @@ def render(run, language: str) -> str:
                         f"**Source task `{task['run_id']}` ({task['workflow']})**")
                      + (f" — {text(task['outcome'])}" if task.get("outcome") else ""))
         lines.append("")
+        if task.get("human_messages"):
+            lines += [tr(f"- 运行中有 {task['human_messages']} 条人工消息送达智能体：结果不是在没有人工参与的情况下产生的。",
+                         f"- {task['human_messages']} human message(s) reached its agents during the task: "
+                         "its results were not produced without human input."), ""]
         if not task["candidates"]:
             lines += [tr("- 没有提交任何结果。", "- No result was submitted."), ""]
         for item in task["candidates"]:

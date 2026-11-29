@@ -14,7 +14,7 @@ from test_web import serving
 from matharcs.config import Config
 from matharcs.models import Problem, Workflow
 from matharcs.runtime.orchestrator import Orchestrator
-from matharcs.web.account import AccountRPC, AccountTimeoutError, CodexAccount
+from matharcs.web.account import AccountRPC, AccountTimeoutError, CodexAccount, public_account
 from matharcs.web.service import WebService
 
 SCRIPT = r'''
@@ -110,10 +110,23 @@ def test_existing_account_not_replaced_and_only_public_fields_returned(account, 
     monkeypatch.setenv("ACCOUNT_TEST_SIGNED_IN", "1")
     state = account.start()
     assert state["authenticated"] and state["login"] is None
-    assert state["account"] == {"type": "chatgpt", "email": "s***@example.com", "plan_type": "pro"}
+    assert state["account"] == {"type": "chatgpt", "email": "sample@example.com", "plan_type": "pro"}
     assert "account/login/start" not in calls(tmp_path)
     assert "account/logout" not in calls(tmp_path)
     assert "test-secret-token" not in json.dumps(state)
+
+
+@pytest.mark.parametrize(("email", "shown"), [
+    ("someone@example.com", "someone@example.com"),
+    ("not an address", None),
+    ("x" * 250 + "@example.com", None),
+    (None, None),
+])
+def test_the_pool_page_shows_the_accounts_own_address_in_full(email, shown):
+    # The page answers only this computer; tokens and identifiers still never leave Codex.
+    account = {"type": "chatgpt", "email": email, "planType": "plus",
+               "accessToken": "secret", "accountId": "acct-1"}
+    assert public_account(account) == {"type": "chatgpt", "email": shown, "plan_type": "plus"}
 
 
 @pytest.mark.parametrize("pending", [False, True])
@@ -343,7 +356,7 @@ def test_external_cli_sign_in_cancels_our_pending_code(account, tmp_path, monkey
     monkeypatch.setattr(account.rpc, "call", external_account)
     state = account.status()
     assert state["authenticated"] and state["login"] is None
-    assert state["account"]["email"] == "o***@example.com"
+    assert state["account"]["email"] == "other@example.com"
     assert calls(tmp_path).count("account/login/cancel") == 1
     # Refreshing or clicking sign-in again must preserve the externally connected account.
     assert account.start()["authenticated"]

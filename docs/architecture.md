@@ -8,7 +8,7 @@ English | [简体中文](architecture.cn.md) · [Overview](../README.md)
 src/matharcs/
   config.py        the configuration schema: pool, teams, assistants, limits; 0.1 migration
   domain/          Pydantic contracts: Run, Problem, Candidate, FormalSubmission, milestones
-  providers/       how an agent is reached: Codex CLI, Responses API; the pool; credentials
+  providers/       how an agent is reached: Codex app-server, Responses API; the pool; credentials
   runtime/         orchestrator (create / drive / resume / stop), the single-assistant loop,
                    prompts, milestones, budgets, resource admission
   solve/           the team engine shared by Solve and Formalize: campaign loop, attempts,
@@ -35,6 +35,10 @@ kind and their acceptance gate.
    prompt, call the agent, read its milestone, apply it. Solve and Formalize use the campaign:
    an owner thread schedules supervisor and worker turns in a thread pool; worker threads
    only produce *receipts*, and only the owner thread changes the checkpoint.
+   A Codex turn is one `codex app-server` process in the seat's own conversation. Its
+   notifications are recorded in the shape `codex exec --json` used, its streamed text apart;
+   a person's message from a seat window is steered into the running turn (see
+   [Seat windows](workflows.md#seat-windows)).
 3. **Milestones.** An agent is free between milestones. At the end of a turn it registers one
    small JSON object (progress, selection, candidate, formalization, organization, stop).
    Nothing else about its work is structured.
@@ -58,15 +62,24 @@ kind and their acceptance gate.
 
 - **Agents are untrusted authors.** Their output, downloaded documents and problem text are
   data. The browser renders all of it as text.
-- **Codex agents** run in Codex's own `workspace-write` sandbox, confined to their workspace
-  inside the run directory. There is no unsandboxed fallback.
+- **Codex agents** run in Codex's own `workspace-write` sandbox; there is no unsandboxed
+  fallback. It limits **writing**: each agent can write only in its own workspace inside the
+  run directory. It does not limit **reading**: an agent's commands can read whatever the user
+  running MathARCS can read, including other agents' workspaces and the logins under
+  `.matharcs/`, and they have network access unless `native_network_access: false`. Run
+  MathARCS as a user that holds nothing an agent must not see.
+- **An agent's brief** is MathARCS's prompt. Codex loads no `AGENTS.md` from the workspace or
+  above it, and no skills or project configuration from above it, so a workspace kept inside
+  a repository does not inherit that repository's instructions. What you place in an agent's
+  login directory (such as `.matharcs/codex-home/AGENTS.md`) or in `~/.agents/skills` does apply.
 - **Submitted Lean** is compiled only inside bubblewrap without network, with a read-only
   toolchain and resource limits. Submitted modules are inspected as data.
 - **Credentials.** Logins live in private directories under `.matharcs/`; API keys come from
   environment variables whose names, never values, are stored. Nothing falls back to another
   account, provider or login.
 - **The local server** binds to loopback, checks `Host` and `Origin`, requires a per-process
-  token for every change, and sends a strict Content-Security-Policy.
+  token for every change, and sends a strict Content-Security-Policy. A seat window shows that
+  seat's workspace read-only and never follows a symbolic link out of it.
 - **Evidence levels** are assigned by the controller. A reviewer's opinion never overrides a
   kernel fact, and formatting never raises a level.
 

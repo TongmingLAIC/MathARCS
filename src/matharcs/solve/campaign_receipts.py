@@ -6,6 +6,7 @@ from matharcs.providers.base import BackendResult, BackendStatus
 from matharcs.runtime import budget
 from matharcs.runtime.milestones import validate_milestone
 from matharcs.runtime.workflows import claims_complete
+from matharcs.solve import messages
 from matharcs.solve.contracts import parse_supervision
 from matharcs.solve.lifecycle import formalizing
 from matharcs.solve.routes import team_of
@@ -56,6 +57,7 @@ class CampaignReceipts:
             return None
         result = BackendResult(**receipt["result"])
         self.coordinator.attempts.remember(run, receipt)
+        messages.confirm(self.store.run_dir(run.id), run, receipt)
         if result.pending:
             self.store.save(run, "solve_remote_pending", task_id=task_id)
             return result.error or "Remote outcome unresolved; resume the existing call"
@@ -83,7 +85,8 @@ class CampaignReceipts:
         if receipt["role"] == "research":
             worker = team.workers[receipt["worker_id"]]
             worker.turns += int(result.invoked)
-            worker.state = "completed" if result.status == BackendStatus.COMPLETED else "interrupted"
+            worker.state = ("completed" if result.status == BackendStatus.COMPLETED
+                            else "limited" if result.status == BackendStatus.RATE_LIMITED else "interrupted")
             board_key = self.coordinator.publish_result(run, receipt, board)
             signal = {
                 "task_id": task_id, "worker_id": worker.id, "group": receipt["group"],
@@ -142,6 +145,12 @@ class CampaignReceipts:
                     # Its conversation holds what it worked out: ask once more instead of
                     # stopping the whole team. A second overrun in a row pauses the run.
                     error = None
+            if receipt["role"] == "research" and result.status == BackendStatus.RATE_LIMITED:
+                # This seat's account reached its limit: it sits out, its words go to the
+                # supervisor as its signal, and the others go on. A supervisor's limit, or
+                # every seat's, still pauses the run (campaign.py); no account is swapped in.
+                history["sat_out"] = True
+                error = None
         state.processed_tasks.append(task_id)
         team.active_attempts = [a for a in team.active_attempts if a["task_id"] != task_id]
         run.native.history.append(history)
@@ -269,7 +278,7 @@ class CampaignReceipts:
             snapshot = run.model_copy(deep=True)
             for worker in self.coordinator.selected_workers(snapshot, config, settings.parallel_agents):
                 existing = team.workers.get(worker.id)
-                if existing is None or existing.state != "running":
+                if existing is None or existing.state not in ("running", "limited"):
                     team.workers[worker.id] = worker
                     state.dispatch.append(worker.id)
             team.rounds += 1

@@ -11,13 +11,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from urllib.parse import parse_qs, quote, urlsplit
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from matharcs.config import DEFAULT_AGENT
 from matharcs.formalize.artifacts import read_formal_artifact
 from matharcs.models import Model, validation_summary
 from matharcs.providers.catalog import ModelCatalog
-from matharcs.providers.pool import AgentRoster, task_backends
+from matharcs.providers.pool import AgentRoster, DefaultAgent, task_backends
 from matharcs.web.account import AccountChangeRequest
 from matharcs.web.jobs import BusyError
 from matharcs.web.model_directory import codex_models
@@ -35,12 +35,24 @@ ASSETS = {
     "/views.js": ("views.js", SCRIPT),
     "/run-view.js": ("run-view.js", SCRIPT),
     "/pool-view.js": ("pool-view.js", SCRIPT),
+    "/agent-view.js": ("agent-view.js", SCRIPT),
     "/app.js": ("app.js", SCRIPT),
     "/mark.svg": ("mark.svg", "image/svg+xml"),
 }
 RUN_ROUTE = re.compile(r"/api/runs/(run-[a-f0-9]{12})(?:/(resume|stop|report|artifact|formal-source|organized|activity|solve-material|solve-message|solve-channel))?")
+# A team seat's window: its turns, transcript and workspace files (read-only).
+SEAT_ROUTE = re.compile(r"/api/runs/(run-[a-f0-9]{12})/seats(?:/([a-z0-9][a-z0-9_.-]{0,99})(?:/(events|files|messages))?)?")
 AGENT_ROUTE = re.compile(r"/api/agents/([a-z][a-z0-9_-]{0,63})/account(?:/(login|switch|logout|cancel))?")
 AGENT_TEST = re.compile(r"/api/agents/([a-z][a-z0-9_-]{0,63})/test")
+
+
+class DefaultEdits(Model):
+    # None returns the default agent to config.yaml's backend section.
+    edits: DefaultAgent | None
+
+
+class SeatMessage(Model):
+    text: str = Field(min_length=1, max_length=8000)
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -181,6 +193,8 @@ class Handler(BaseHTTPRequestHandler):
                 codex_auth=query.get("codex_auth", [None])[0],
                 codex_api_key_env=query.get("codex_api_key_env", [None])[0],
             ))
+        elif match := SEAT_ROUTE.fullmatch(path):
+            self.seat_window(*match.groups())
         elif match := RUN_ROUTE.fullmatch(path):
             run_id, action = match.groups()
             if action is None:
@@ -285,6 +299,29 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.respond(404, {"error": "Not found"})
 
+    def seat_window(self, run_id, seat, action):
+        windows = self.server.service.windows
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        if any(len(values) != 1 for values in query.values()):
+            raise ValueError("Repeat no query parameter")
+        if action == "messages":
+            self.respond(405, {"error": "Use POST to send a message"})
+        elif action == "events":
+            after, live = query.get("after", ["0"])[0], query.get("live", [None])[0]
+            if (set(query) - {"turn", "after", "live"} or "turn" not in query
+                    or not all(value.isdigit() and len(value) <= 15 for value in (after, live or "0"))):
+                raise ValueError("Supply one turn and optional numeric cursors")
+            self.respond(200, windows.events(run_id, seat, query["turn"][0], int(after),
+                                             None if live is None else int(live)))
+        elif action == "files":
+            if set(query) - {"path"}:
+                raise ValueError("Supply at most one workspace path")
+            self.respond(200, windows.files(run_id, seat, query.get("path", [""])[0]))
+        elif query:
+            raise ValueError("This request takes no query parameters")
+        else:
+            self.respond(200, windows.seat(run_id, seat) if seat else windows.seats(run_id))
+
     def do_POST(self):
         if self.allowed(mutating=True):
             self.guarded(self.post)
@@ -317,6 +354,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(202, self.server.service.start(
                     StartRequest.model_validate(data), ensure_ready=self.server.ensure_ready,
                 ))
+        elif path == "/api/agents/default":
+            request = DefaultEdits.model_validate(data)
+            with self.server.mutation_lock:
+                result = self.server.agents.save_default(request.edits)
+                self.server.catalog.clear()
+                self.respond(200, {**result, "csrf_token": self.server.csrf_token})
         elif path == "/api/agents":
             roster = AgentRoster.model_validate(data)
             with self.server.mutation_lock:
@@ -345,6 +388,10 @@ class Handler(BaseHTTPRequestHandler):
                 if identifier == DEFAULT_AGENT:
                     self.server.catalog.clear()
                 self.respond(200, result)
+        elif (match := SEAT_ROUTE.fullmatch(path)) and match.group(3) == "messages":
+            # Read by the run's own campaign; sending one changes no run state here.
+            request = SeatMessage.model_validate(data)
+            self.respond(202, self.server.service.windows.send(match.group(1), match.group(2), request.text))
         elif match := RUN_ROUTE.fullmatch(path):
             run_id, action = match.groups()
             if action == "resume":

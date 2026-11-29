@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from matharcs.config import load_config
-from matharcs.providers.pool import AgentPool
+from matharcs.providers.pool import AgentPool, workspace_config
 from matharcs.storage.core import Store
+from matharcs.web.agent_window import AgentWindows
 from matharcs.web.jobs import Jobs
 from matharcs.web.operations import WorkflowOperations
 from matharcs.web.queries import RunQueries
@@ -22,11 +22,12 @@ class WebService:
         self.config_path = config_path
         self.jobs = Jobs(self.store)
         self.queries = RunQueries(self.store, self.jobs)
+        self.windows = AgentWindows(self.store, busy=self.jobs.running)
         # Read current workspace defaults at command time, never at service startup.
         self.operations = WorkflowOperations(self.store, self.jobs, lambda: self.config())
 
     def config(self):
-        return load_config(self.store.root, self.config_path)
+        return workspace_config(self.store.root, self.config_path)
 
     def summary(self, run):
         return self.queries.summary(run)

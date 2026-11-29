@@ -3,6 +3,8 @@
 
 (() => {
   const { state, L, h, api, toast, field, go, safeLink, labels } = MathARCS;
+  // Copies of one agent a new task may seat from the browser (the command line is not capped).
+  const MAX_COPIES = 3;
 
   // ---------- Draft: what the user has typed; never overwritten by polling ----------
   function draftOf(flow) {
@@ -12,9 +14,9 @@
       Object.assign(draft, { ready: true, budget: "", calls: "", instructions: "" });
       if (flow === "solve" || flow === "formalize") {
         draft.seats = {};
-        for (const id of base.agents || ["default"]) draft.seats[id] = (draft.seats[id] || 0) + 1;
+        for (const id of base.agents || []) draft.seats[id] = Math.min(MAX_COPIES, (draft.seats[id] || 0) + 1);
         Object.assign(draft, { supervisor: base.supervisor || "", groups: "", adaptive: Boolean(base.adaptive_coordination) });
-      } else draft.agent = base.agent || "default";
+      } else draft.agent = base.agent || state.pool[0]?.id || "";
       if (flow === "solve") Object.assign(draft, { mode: "type", title: "", statement: "", problem_id: "", discovery: null, full: Boolean(state.defaults.full_budget) });
       if (flow === "formalize") Object.assign(draft, { mode: "run", from_run: "", candidate_id: "", problem_id: "", title: "", statement: "", proof: "" });
       if (flow === "find") Object.assign(draft, { query: "", source: "", count: 5 });
@@ -26,6 +28,15 @@
   const agentName = (agent) => agent.label || agent.id;
   function agentMeta(agent) {
     return [labels.kind(agent.kind), agent.model || L("服务默认模型", "provider default"), agent.reasoning_effort].filter(Boolean).join(" · ");
+  }
+  /** Seat names as the server will number them: copies of one agent get #2, #3, … */
+  function seatNames(seats) {
+    const counts = {};
+    return seats.map((id) => {
+      counts[id] = (counts[id] || 0) + 1;
+      const agent = poolById(id), name = agent ? agentName(agent) : id;
+      return counts[id] === 1 ? name : `${name} #${counts[id]}`;
+    });
   }
   function selection(draft) {
     return Object.entries(draft.seats || {}).flatMap(([id, count]) => (poolById(id) ? Array(count).fill(id) : []));
@@ -68,7 +79,7 @@
     const rows = state.pool.map((agent) => {
       const count = draft.seats[agent.id] || 0;
       const blocked = flow === "formalize" && agent.kind === "responses";
-      const step = (delta) => () => { draft.seats[agent.id] = Math.max(0, Math.min(32, count + delta)); MathARCS.render(); };
+      const step = (delta) => () => { draft.seats[agent.id] = Math.max(0, Math.min(MAX_COPIES, count + delta)); MathARCS.render(); };
       return h(`div.seat${count ? ".on" : ""}`,
         h("div", h("div.name", agentName(agent)), h("div.meta", blocked
           ? L("无本地工作区，不能担任形式化席位（可做主管）", "No local workspace: cannot take a Formalize seat (can supervise)")
@@ -76,18 +87,19 @@
         h("div.stepper",
           h("button", { type: "button", disabled: !count, onclick: step(-1), "aria-label": L("减少席位", "Fewer seats") }, "−"),
           h("output", String(count)),
-          h("button", { type: "button", disabled: blocked || seats.length >= 32, onclick: step(1), "aria-label": L("增加席位", "More seats") }, "+")));
+          h("button", { type: "button", disabled: blocked || count >= MAX_COPIES || seats.length >= 32, onclick: step(1), "aria-label": L("增加副本", "One more copy") }, "+")));
     });
     const supervisors = [["", L("由 1 号席位兼任（两次研究之间）", "Seat 1, between its own turns")],
       ...state.pool.map((agent) => [agent.id, `${agentName(agent)} — ${L("独立连接", "dedicated connection")}`])];
     return h("div.card.card-pad.stack",
       h("div.section-title", h("h2", L("团队", "Team")),
         h("button.btn.ghost.sm", { type: "button", onclick: () => go("pool") }, L("管理智能体池 →", "Manage pool →"))),
-      h("p.hint", flow === "formalize"
-        ? L("从池中选择任意数量的形式化席位。同一智能体可占多个席位（同账号、多会话）。", "Seat any number of formalizers from the pool. One agent can take several seats (same account, separate sessions).")
-        : L("从池中选择任意数量的研究席位。同一智能体可占多个席位（同账号、多会话）。", "Seat any number of researchers from the pool. One agent can take several seats (same account, separate sessions).")),
+      h("p.hint", (flow === "formalize" ? L("从池中选择形式化席位。", "Seat formalizers from the pool. ") : L("从池中选择研究席位。", "Seat researchers from the pool. "))
+        + L(`数字是副本数（每个智能体最多 ${MAX_COPIES} 个）：副本共用它的账号，各自独立对话、并行工作，额度消耗随副本数增加；副本自动编号。`,
+          `The number is copies (up to ${MAX_COPIES} per agent): they share its account, each in its own conversation, in parallel; usage grows with the copies. Copies are numbered automatically.`)),
       h("div.seat-list", rows),
       h("div.spread", h("span.hint", L("席位总数", "Total seats")), h("strong", String(seats.length))),
+      seats.length ? h("div.seat-names", seatNames(seats).map((name) => h("span.chip", name))) : null,
       field(L("主管", "Supervisor"), select(draft, "supervisor", supervisors)),
       h("p.hint", L("主管提出思路、审查每个提交的精确版本并综合结论；研究者自主选择方向。", "The supervisor offers ideas, reviews each exact submission and synthesizes; workers choose their own directions.")));
   }
@@ -185,6 +197,7 @@
   // ---------- Start ----------
   function blockReason(flow, draft) {
     if (!state.csrf || !state.defaults) return L("正在连接…", "Connecting…");
+    if ((flow === "find" || flow === "organize") && !poolById(draft.agent)) return L("先在智能体池添加一个智能体。", "Add an agent to the pool first.");
     if (flow === "solve") {
       if (!selection(draft).length) return L("至少选择一个研究席位。", "Seat at least one researcher.");
       if (draft.mode === "type" ? !draft.statement.trim() : !draft.problem_id) return L("请填写或选择问题。", "Enter or choose a problem.");

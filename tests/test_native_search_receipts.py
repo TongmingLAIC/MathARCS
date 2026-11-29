@@ -118,16 +118,16 @@ def test_interrupted_search_keeps_original_timestamp_and_cannot_refresh_stale_ev
     assert any("no recent observed search-tool receipt" in reason for reason in assessment.reasons)
 
 
-@pytest.mark.parametrize("behavior", ["search_before_session", "search_session_changes"])
-def test_search_receipts_cannot_cross_session_confirmation_boundaries(store, native_config, monkeypatch, behavior):
-    monkeypatch.setenv("MATHARCS_NATIVE_FAKE", behavior)
+def test_the_conversation_is_confirmed_before_any_search_is_recorded(store, native_config, monkeypatch):
+    """Codex's answer to thread/start or thread/resume confirms the conversation before the turn
+    starts, so no search can precede it, and none can come from another conversation mid-turn
+    (an exec event stream allowed both; the missing and wrong-session cases are tested above)."""
+    monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "search_trace")
     native_config.budget.max_iterations = 1
     engine = Orchestrator(store)
     run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
-    assert not store.load(run.id).observations
-    assert not run.shortlist and not run.candidates
-    if behavior == "search_before_session":
-        assert run.native.history[0]["runtime"]["tool_observations_confirmed"]
-        assert run.native.history[0]["runtime"]["search_queries"] == []
-    else:
-        assert not run.native.history[0]["runtime"]["tool_observations_confirmed"]
+    log = next(store.run_dir(run.id).glob("tasks/*/attempt-*/codex.events.jsonl"))
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert events[0] == {"type": "thread.started", "thread_id": run.native.solver_session_id}
+    assert not any(event["type"] == "thread.started" for event in events[1:])
+    assert run.native.history[0]["runtime"]["tool_observations_confirmed"]

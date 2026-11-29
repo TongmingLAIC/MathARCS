@@ -11,6 +11,12 @@
     return h(`span.chip${run.busy && tone === "live" ? ".accent.live" : tone && tone !== "live" ? "." + tone : ""}`, label);
   };
   const list = (items) => (items?.length ? h("ul.prose", items.map((item) => h("li", item))) : null);
+  // A research seat's state; "limited" sits out after its account reached its usage limit.
+  const WORKER = {
+    running: () => [L("工作中", "working"), "accent.live"], completed: () => [L("已返回", "returned"), ""],
+    interrupted: () => [L("中断", "interrupted"), "warn"], limited: () => [L("额度已用完", "usage limit reached"), "warn"],
+  };
+  const workerChip = (value) => { const [label, tone] = WORKER[value]?.() || [value, ""]; return h(`span.chip${tone ? "." + tone : ""}`, label); };
 
   // ---------- History ----------
   function groups() {
@@ -139,16 +145,20 @@
     const team = run.team;
     if (!team) return h("div.empty", L("这是单智能体助手任务。", "This is a single-assistant task."));
     const theorems = team.messages.filter((message) => message.kind !== "intent");
+    // Each seat's own window: its workspace and its turns as they happen, in a new tab.
+    const seatWindow = (seat, label) => h("a.btn.sm", { href: `#/runs/${run.id}/agents/${seat}`, target: "_blank", rel: "noopener" }, label);
     return h("div.stack",
       h("div.row", h("span.chip", `${L("阶段", "Phase")}: ${team.campaign.phase}`), h("span.chip", `${L("调度轮次", "Rounds")}: ${team.rounds}`),
         team.supervisor_running ? h("span.chip.accent.live", L("主管审查中", "Supervisor reviewing")) : null,
-        team.campaign.review_requested ? h("span.chip.warn", L("等待主管审查", "Review pending")) : null),
+        team.campaign.review_requested ? h("span.chip.warn", L("等待主管审查", "Review pending")) : null,
+        seatWindow("supervisor", L("主管窗口 ↗", "Supervisor window ↗"))),
       team.campaign.summary ? h("div.card.card-pad.stack-sm", h("h3", L("主管综合意见", "Supervisor synthesis")), h("div.prose", team.campaign.summary)) : null,
       h("div.worker-grid", team.workers.map((worker) => h("div.item", h("div.stack-sm",
-        h("div.spread", h("h4", worker.label), h(`span.chip${worker.state === "running" ? ".accent.live" : ""}`, worker.state)),
+        h("div.spread", h("h4", worker.label), workerChip(worker.state)),
         h("div.hint", [worker.model, `${L("小组", "group")} ${worker.group}`, `${worker.turns} ${L("轮", "turns")}`].filter(Boolean).join(" · ")),
         h("div.hint", worker.objective),
-        worker.progress?.text ? fold(`${run.id}-${worker.id}-progress`, L("最近输出", "Latest output"), h("div.code", worker.progress.text.slice(-4000))) : null)))),
+        worker.progress?.text ? fold(`${run.id}-${worker.id}-progress`, L("最近输出", "Latest output"), h("div.code", worker.progress.text.slice(-4000))) : null,
+        h("div.row", seatWindow(worker.id, L("打开窗口 ↗", "Open window ↗"))))))),
       h("div.card.card-pad.stack-sm", h("h3", `${L("证明板", "Proof board")} · ${theorems.length}`),
         theorems.length ? h("table.table", h("thead", h("tr", [L("条目", "Entry"), L("类型", "Kind"), L("作者", "Author"), L("状态", "Standing")].map((label) => h("th", label)))),
           h("tbody", theorems.slice(-80).reverse().map((message) => h("tr", h("td", message.title), h("td", message.kind), h("td", message.author), h("td", chip(labels.standing(message.standing)))))))
@@ -250,7 +260,9 @@
     if (!tabs.some(([key]) => key === state.tab)) state.tab = "overview";
     const notes = [run.last_error ? h("div.notice.bad", run.last_error) : null,
       !run.busy && run.worker?.error ? h("div.notice.warn", run.worker.error) : null,
-      run.stop_reason && run.stop_reason !== run.last_error ? h(`div.notice${run.state === "COMPLETED" ? "" : ".warn"}`, labels.outcome(run.stop_reason)) : null];
+      run.stop_reason && run.stop_reason !== run.last_error ? h(`div.notice${run.state === "COMPLETED" ? "" : ".warn"}`, labels.outcome(run.stop_reason)) : null,
+      run.human_messages ? h("div.notice.warn", L(`本次运行中有 ${run.human_messages} 条人工消息送达智能体：结果不是在没有人工参与的情况下产生的。`,
+        `${run.human_messages} human message(s) reached the agents during this run: its results were not produced without human input.`)) : null];
     const body = { overview, team: teamTab, results, activity,
       record: (item) => h("div.stack-sm", h("div.row", h("a.btn.sm", { href: `/api/runs/${item.id}/report`, download: `${item.id}.md` }, L("下载记录 ↓", "Download record ↓"))), h("div.code", item.report.text || L("暂无记录。", "No record yet."))) }[state.tab](run);
     return h("div.card.card-pad",

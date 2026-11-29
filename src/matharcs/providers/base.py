@@ -95,7 +95,9 @@ def resolve_codex(
 class WorkBackend:
     """Isolated Codex CLI account, environment and authentication shared by Codex transports."""
 
-    required_flags = ("--json",)
+    # Codex turns run through `codex app-server` (providers/app_server.py); its help must list this.
+    help_command = ("app-server",)
+    required_flags = ("--listen",)
 
     def __init__(self, config: BackendConfig, root: Path | None = None):
         self.config = config
@@ -141,7 +143,7 @@ class WorkBackend:
                     "your normal Codex CLI / IDE login is separate."
                 )
         result = subprocess.run(
-            [executable, "exec", "--help"],
+            [executable, *self.help_command, "--help"],
             text=True,
             capture_output=True,
             timeout=remaining_timeout(),

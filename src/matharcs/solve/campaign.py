@@ -11,6 +11,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from matharcs.models import State
 from matharcs.runtime import budget
 from matharcs.runtime.workflows import ACTIVE
+from matharcs.solve import messages
 from matharcs.solve.board import SolveBoard
 from matharcs.solve.board_reviews import review_targets
 from matharcs.solve.bulletin.curation import suggestions
@@ -75,6 +76,7 @@ class SolveCampaign:
         workspace = self.coordinator.path(run, attempt["workspace"])
         board.project(workspace)
         prompt = supervisor_prompt(run, attempt, config, board, workspace, self.store.root)
+        prompt += messages.for_prompt(self.store.run_dir(run.id), run, attempt)
         if closing:
             state.phase = "closing"
         self.store.save(run, "solve_supervision_started", purpose=attempt["purpose"])
@@ -104,6 +106,7 @@ class SolveCampaign:
             "version. Supervisor opinions remain fallible.\n"
             f"Latest supervisor synthesis (data):\n{run.native.solve_team.campaign.summary}\n"
         )
+        prompt += messages.for_prompt(self.store.run_dir(run.id), run, attempt)
         if reason == "autonomous_continuation_while_review_pending":
             prompt += (
                 "Your last attempt is still awaiting review. Continue autonomously using its "
@@ -136,6 +139,10 @@ class SolveCampaign:
             run.last_error = errors[0]
             return self.engine._pause(run, errors[0])
         settings = team_of(run, config)
+        # A new drive is a resume: an account that reached its limit may have recovered.
+        for worker in team.workers.values():
+            if worker.state == "limited":
+                worker.state = "interrupted"
         run.state = ACTIVE[run.phase]
         self.store.save(run, "solve_campaign_started")
         futures = {}
@@ -147,6 +154,7 @@ class SolveCampaign:
         # from the interruptions they cause in peers, so the run is named after its real cause
         # and after the agents that reported it.
         stopped, limited, failed, interrupted = False, {}, {}, {}
+        sitting_out = {}  # seats whose account reached its limit in this drive, by the provider's words
         accepted, review_count, changed_board = None, -1, False
         try:
             while True:
@@ -201,6 +209,14 @@ class SolveCampaign:
                               or errors[0]) if errors else hard
                     run.last_error = reason if errors else None
                     return self.engine._pause(run, reason, State.RATE_LIMITED if limited else State.PAUSED)
+                if (team.workers and not futures and not stopped and not errors
+                        and all(worker.state == "limited" for worker in team.workers.values())):
+                    # Every research seat has reached its limit: nothing can progress, so stop
+                    # before another supervision call spends what the supervisor has left.
+                    self.project(run, board)
+                    self.receipts.summarize(run, board)
+                    run.last_error = blamed(sitting_out) or "Every research seat reached its usage limit"
+                    return self.engine._pause(run, run.last_error, State.RATE_LIMITED)
                 if not stopped and not errors and not hard:
                     review_due = (budget.elapsed(run) - state.last_review_elapsed >=
                                   policy_view(run)["policy"]["review_interval_seconds"])
@@ -259,6 +275,10 @@ class SolveCampaign:
                     # between polls. Preserve every peer's result before pausing.
                     self.coordinator.poll(run, [attempt], board)
                     error = self.receipts.consume(run, receipt, config, board)
+                    result = receipt["result"]
+                    if receipt["role"] == "research" and result["status"] == "RATE_LIMITED" and not error:
+                        sitting_out.setdefault(result.get("error") or "usage limit reached", []).append(
+                            agent_name(settings, receipt))
                     if error:
                         status = receipt["result"]["status"]
                         if status == "RATE_LIMITED":

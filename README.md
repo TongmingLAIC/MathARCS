@@ -71,7 +71,7 @@ choose seats → **Start solving**. Tasks run in the background; close the page 
 The same from a terminal:
 
 ```bash
-matharcs agents login                                   # sign the default agent in
+matharcs agents login                                   # sign in the agent `default` (or: login <id>)
 matharcs agents test                                    # one minimal request per agent: is it accepted?
 matharcs solve --prompt "Prove that ..." --agents default,default --budget-time 2h
 matharcs formalize --from-run run-xxxxxxxxxxxx          # needs Lean 4 + bubblewrap, see docs

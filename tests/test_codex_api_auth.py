@@ -9,6 +9,7 @@ import time
 import tomllib
 
 import pytest
+from fake_app_server import PREAMBLE
 from test_native import FAKE_NATIVE
 
 from matharcs.config import Agent, AgentSlot, BackendConfig, Config, SolveConfig
@@ -53,7 +54,7 @@ def api_codex(tmp_path, monkeypatch):
     path = tmp_path / "codex-api-fixture"
     # Keep native scripted session/milestone behavior, but assert all auth boundaries.
     source = FAKE_NATIVE.replace("args = sys.argv[1:]", "args = sys.argv[1:]\n" + API_PROBE)
-    path.write_text(f"#!{sys.executable}\n" + source)
+    path.write_text(f"#!{sys.executable}\n" + PREAMBLE + source)
     path.chmod(0o755)
     monkeypatch.setenv("OWN_API_KEY", SYNTHETIC_KEY)
     monkeypatch.setenv("PEER_KEY", "synthetic-peer-key")
@@ -148,7 +149,7 @@ def test_api_preflight_uses_no_login_and_never_exposes_key_to_probes(tmp_path, a
     ready = backend.check()
     assert ready["authentication"] == "API key"
     records = [json.loads(line) for line in (tmp_path / "api-probe.jsonl").read_text().splitlines()]
-    assert [item["args"] for item in records] == [["--version"], ["exec", "--help"]]
+    assert [item["args"] for item in records] == [["--version"], ["app-server", "--help"]]
     assert all(not item["selected_key"] and not item["original_key"] and not item["peer_key"] for item in records)
     assert not list((tmp_path / ".matharcs").rglob("auth.json"))
 

@@ -20,6 +20,7 @@ from matharcs.organize.downloads import summary as organization_summary
 from matharcs.organize.workflow import eligible as organizable
 from matharcs.runtime import budget
 from matharcs.runtime.resources import Coordinator
+from matharcs.solve import messages
 from matharcs.solve.coordination_policy import view as policy_view
 from matharcs.solve.lifecycle import at_limit
 from matharcs.storage.core import Store, safe_path
@@ -92,6 +93,7 @@ class RunQueries:
             "shortlist_count": len(run.shortlist),
             "candidate_count": len(run.candidates) if run.workflow != Workflow.ORGANIZE else 0,
             "outcome": research_outcome(run),
+            "human_messages": messages.delivered(run),
             "organized": self.organized(run),
             # Which follow-up tasks this run can feed right now.
             "can_formalize": not busy and formal_source.blocker(run) is None,

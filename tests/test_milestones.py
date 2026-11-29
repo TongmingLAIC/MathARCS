@@ -98,3 +98,13 @@ def test_registered_problem_cannot_be_replaced_by_a_milestone(prepared):
         validate_milestone(turn, data | result | {"problem": easier.model_dump(mode="json")})
     with pytest.raises(ValueError, match="precise problem must be registered"):
         validate_milestone(turn.model_copy(update={"problem": None}), data | result)
+
+
+@pytest.mark.parametrize("opening", ["```matharcs JSON", "```matharcs json", "```matharcs  "])
+def test_a_block_opened_with_words_after_its_label_is_still_that_block(prepared, opening):
+    # The prompt asks for "a fenced ```matharcs JSON block"; models then open it that way.
+    run, _, data = prepared
+    text = f"Answer\n{opening}\n" + json.dumps(data) + "\n```\n"
+    assert answer_milestone(run, text)["summary"] == "A lemma"
+    other = "Answer\n```matharcs-draft\n" + json.dumps(data) + "\n```\n"
+    assert answer_milestone(run, other) is None  # another label is not this block

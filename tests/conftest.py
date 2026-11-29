@@ -7,6 +7,9 @@ from matharcs.config import Config
 from matharcs.providers.credentials import AUTH_ENV_NAMES
 from matharcs.storage.core import Store
 
+# Scripted Codex stand-ins import the app-server bridge (fake_app_server.py) from here.
+os.environ["MATHARCS_TESTS_DIR"] = os.path.dirname(os.path.abspath(__file__))
+
 GUARD = """#!/bin/sh
 echo "A test tried to start the real Codex CLI. Script the agent instead (tests/agents.py)." >&2
 exit 97

@@ -22,6 +22,8 @@
   function chrome() {
     document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
     document.documentElement.dataset.theme = state.theme;
+    document.body.classList.toggle("window", state.route.name === "agent");
+    if (state.route.name !== "agent") document.title = "MathARCS";
     document.getElementById("tagline").textContent = L("数学研究实验平台", "Math research platform");
     document.getElementById("language").textContent = state.lang === "zh" ? "English" : "中文";
     document.getElementById("theme").textContent = state.theme === "dark" ? L("浅色", "Light") : L("深色", "Dark");
@@ -31,7 +33,7 @@
     const active = state.runs.filter((run) => run.busy).length;
     const counts = { runs: active || state.runs.length, pool: state.pool.length, problems: state.problems.length };
     mount(document.getElementById("nav"), h("div.nav-label", L("工作区", "Workspace")), NAV.map(([name, label, path]) =>
-      h("button", { type: "button", class: state.route.name === name ? "active" : "", onclick: () => MathARCS.go(name) }, icon(path), label(),
+      h("button", { type: "button", class: (state.route.name === "agent" ? "runs" : state.route.name) === name ? "active" : "", onclick: () => MathARCS.go(name) }, icon(path), label(),
         counts[name] ? h(`span.count${name === "runs" && active ? ".live" : ""}`, String(counts[name])) : null)));
     mount(document.getElementById("banner"), state.configError ? h("div.notice.bad", state.configError) : null);
   }
@@ -41,7 +43,8 @@
     const focused = document.activeElement, key = focused?.dataset?.field;
     const caret = key && typing(focused) && focused.type !== "number" && focused.type !== "url" ? [focused.selectionStart, focused.selectionEnd] : null;
     chrome();
-    mount(document.getElementById("view"), (views[state.route.name] || views.new)());
+    const container = document.getElementById("view"), node = (views[state.route.name] || views.new)();
+    if (!(node instanceof Node && container.childNodes.length === 1 && container.firstChild === node)) mount(container, node);
     if (key) {
       const again = document.querySelector(`[data-field="${key}"]`);
       if (again) {
@@ -77,14 +80,15 @@
   MathARCS.refresh = refresh;
 
   function route() {
-    const [, name = "new", id = null] = location.hash.match(/^#\/([a-z]+)(?:\/(run-[a-f0-9]{12}))?$/) || [];
-    const known = NAV.some(([key]) => key === name) ? name : "new";
+    const [, name = "new", id = null, seat = null] = location.hash.match(/^#\/([a-z]+)(?:\/(run-[a-f0-9]{12})(?:\/agents\/([a-z0-9][a-z0-9_.-]{0,99}))?)?$/) || [];
+    let known = NAV.some(([key]) => key === name) ? name : "new";
+    if (known === "runs" && id && seat) known = "agent";
     if (known !== state.route.name || id !== state.route.id) { state.resuming = false; }
-    state.route = { name: known, id };
+    state.route = { name: known, id, seat };
     if (known === "runs" && !id && state.runs.length) { MathARCS.go("runs", state.runs[0].id); return; }
     if (known === "runs" && id) preference("matharcs.run", id);
     if (known === "pool") {
-      api("/api/agents").then((data) => { state.pool = data.agents; state.poolView.providers = data.providers; MathARCS.poolTick(true); render(); }).catch(() => {});
+      api("/api/agents").then((data) => { state.pool = data.agents; state.poolView.providers = data.providers; state.poolView.defaultRemoved = data.default_removed; MathARCS.poolTick(true); render(); }).catch(() => {});
     }
     signature = "";
     render();

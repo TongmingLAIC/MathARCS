@@ -27,6 +27,8 @@ class ChatBackend:
             "persistent_sessions": True,
             "billing": "Provider API" if self.config.provider not in {None, "chat"} else "OpenAI API",
             "tools": self.config.chat.tools,
+            # A person's message joins the next tool continuation of a team seat's turn.
+            "steering": self.local_tools is not None,
         }
 
     def check(self):
@@ -179,11 +181,11 @@ class ChatBackend:
             artifacts=[str(directory / "response.json")],
         )
 
-    def _poll(self, client, response, directory, deadline, cancelled, on_session):
+    def _poll(self, client, response, directory, deadline, cancelled, on_session, steering=lambda: []):
         if self.local_tools is not None:
             from matharcs.providers.response_tools import run_tools
 
-            return run_tools(self, client, response, directory, deadline, cancelled, on_session)
+            return run_tools(self, client, response, directory, deadline, cancelled, on_session, steering)
         return self._poll_response(client, response, directory, deadline, cancelled, on_session)
 
     def _poll_response(self, client, response, directory, deadline, cancelled, on_session):
@@ -230,8 +232,9 @@ class ChatBackend:
         reviewer=False,
         cancelled=lambda: False,
         on_session=lambda value: None,
+        steering=lambda: [],
     ):
-        return self._invoke(prompt, directory, timeout, session_id, cancelled, on_session)
+        return self._invoke(prompt, directory, timeout, session_id, cancelled, on_session, steering=steering)
 
     def recover_native(
         self, directory, timeout, cancelled=lambda: False, on_session=lambda value: None
@@ -262,7 +265,8 @@ class ChatBackend:
             and result.get("error") in errors
         )
 
-    def _invoke(self, prompt, directory, timeout, session_id, cancelled, on_session, recover=False):
+    def _invoke(self, prompt, directory, timeout, session_id, cancelled, on_session, recover=False,
+                steering=lambda: []):
         try:
             setup = self.check()
         except ValueError as error:
@@ -336,7 +340,7 @@ class ChatBackend:
                     submitted = True
                     response = self._request(client, "POST", "responses", deadline, json=request)
                     self._save(directory, response)
-                return self._poll(client, response, directory, deadline, cancelled, on_session)
+                return self._poll(client, response, directory, deadline, cancelled, on_session, steering)
         except KeyboardInterrupt:
             if response:
                 try:

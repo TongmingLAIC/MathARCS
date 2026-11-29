@@ -12,6 +12,7 @@ import httpx
 import pytest
 import yaml
 from agents import FAILING, LEAN, STATEMENT, TeamBackend
+from fake_app_server import PREAMBLE
 from typer.testing import CliRunner
 
 from matharcs import __version__
@@ -36,7 +37,7 @@ from matharcs.web.service import ResumeRequest, StartRequest, WebService
 
 SIGNED_IN = {
     "available": True, "authenticated": True,
-    "account": {"type": "chatgpt", "email": "t***@example.com", "plan_type": "pro"},
+    "account": {"type": "chatgpt", "email": "tester@example.com", "plan_type": "pro"},
     "login": None,
 }
 
@@ -60,7 +61,7 @@ if args[-2:] == ["login", "status"]:
     print("Logged in using ChatGPT")
     raise SystemExit
 if "--help" in args:
-    print("--json --output-last-message --sandbox resume")
+    print("--json --output-last-message --sandbox resume --listen")
     raise SystemExit
 
 sys.path.insert(0, __TESTS__)
@@ -79,7 +80,7 @@ def counters(usage):
 behavior = os.environ.get("MATHARCS_NATIVE_FAKE", "complete")
 prompt = sys.stdin.read()
 ids = dict(re.findall(r"(?m)^(run_id|task_id): (.+)$", prompt))
-session = args[-2] if "resume" in args else str(uuid.uuid4())
+session = args[-2] if "resume" in args else os.environ.get("MATHARCS_FAKE_THREAD_ID") or str(uuid.uuid4())
 record = Path(os.environ["CODEX_HOME"]) / "sessions" / (session + ".jsonl")
 record.parent.mkdir(parents=True, exist_ok=True)
 usage = {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
@@ -129,7 +130,7 @@ emit({"type": "turn.completed", "usage": usage})
 
 def scripted_codex(path):
     """Write the stand-in CLI; returns the path to configure as backend.codex_command."""
-    path.write_text(f"#!{sys.executable}\n" + FAKE_CODEX.replace(
+    path.write_text(f"#!{sys.executable}\n" + PREAMBLE + FAKE_CODEX.replace(
         "__TESTS__", repr(str(Path(__file__).parent))))
     path.chmod(0o755)
     return str(path)
@@ -276,9 +277,10 @@ def test_bootstrap_describes_workspace_defaults_pool_and_lean_without_connection
         defaults = data["defaults"]
         assert defaults["budget_minutes"] == 1 and defaults["max_iterations"] == 10
         assert defaults["full_budget"] is False and defaults["allow_api_billing"] is True
-        assert defaults["solve"]["agents"] == defaults["formalize"]["agents"] == ["default"]
+        # No agent is preferred: a new task starts with none chosen unless config.yaml chose a team.
+        assert defaults["solve"]["agents"] == defaults["formalize"]["agents"] == []
         assert defaults["solve"]["supervisor"] is None
-        assert defaults["find"] == defaults["organize"] == {"agent": "default"}
+        assert defaults["find"] == defaults["organize"] == {"agent": None}
         assert [(agent["id"], agent["source"], agent["kind"], agent["model"], agent["editable"])
                 for agent in data["pool"]] == [("default", "builtin", "codex", "configured-model", False)]
         assert data["version"] == __version__
