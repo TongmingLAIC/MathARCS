@@ -69,7 +69,7 @@ def bridge(argv):
     script, split = argv[0], argv.index("app-server")
     prefix, settings = argv[1:split], [arg for arg in argv[split + 1:] if arg not in ("--listen", "stdio://")]
     behavior = os.environ.get("MATHARCS_NATIVE_FAKE") or os.environ.get("MATHARCS_FAKE_BEHAVIOR", "")
-    threads, active = {}, {}
+    threads, active, turns = {}, {}, []
 
     def run(thread, turn, prompt):
         state = threads[thread]
@@ -100,6 +100,9 @@ def bridge(argv):
                     notify("item/agentMessage/delta", threadId=thread, turnId=turn, itemId=item["id"], delta=item["text"])
                     last = item["text"]
                 notify("item/started" if kind == "item.started" else "item/completed", threadId=thread, turnId=turn, item=item)
+            elif kind == "matharcs.token_usage":  # a stand-in's running total, mid-turn
+                total = {CAMEL[key]: value for key, value in event["usage"].items() if key in CAMEL}
+                notify("thread/tokenUsage/updated", threadId=thread, turnId=turn, tokenUsage={"total": total, "last": total})
             elif kind == "turn.completed":
                 ended = {"status": "completed", "usage": event.get("usage")}
             elif kind in ("turn.failed", "error"):
@@ -153,7 +156,9 @@ def bridge(argv):
             turn = str(uuid.uuid4())
             send({"id": identifier, "result": {"turn": {"id": turn, "status": "inProgress"}}})
             prompt = "".join(part.get("text", "") for part in params.get("input") or [])
-            threading.Thread(target=run, args=(params["threadId"], turn, prompt), daemon=True).start()
+            runner = threading.Thread(target=run, args=(params["threadId"], turn, prompt), daemon=True)
+            runner.start()
+            turns.append(runner)
         elif method == "turn/steer":
             if active.get("turn") != params.get("expectedTurnId"):
                 send({"id": identifier, "error": {"code": -32600, "message": "no active turn to steer"}})
@@ -176,3 +181,5 @@ def bridge(argv):
             send({"id": identifier, "error": {"code": -32601, "message": f"unsupported: {method}"}})
     if active.get("process"):
         active["process"].kill()
+    for runner in turns:  # as Codex does, report how each turn ended before exiting
+        runner.join(timeout=5)

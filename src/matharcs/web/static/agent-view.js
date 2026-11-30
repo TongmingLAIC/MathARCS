@@ -243,7 +243,9 @@
       case "plan_text":
         return entry.text ? h("div.aw-entry.aw-note", h("div.hint", L("计划", "Plan")), h("div.aw-text", entry.text)) : null;
       case "user":
-        return h("div.aw-entry.aw-user", h("div.hint", L("你发送的消息", "Your message")), h("div.aw-text", entry.text));
+        return h("div.aw-entry.aw-user", h("div.hint", entry.replayed
+          ? L("你发送的消息（上一回合中断，续接时重新附上）", "Your message (sent again: the turn it went with was cut short)")
+          : L("你发送的消息", "Your message")), h("div.aw-text", entry.text));
       case "retry":
         return h("div.aw-entry.hint", `${L("重试：", "Retrying: ")}${entry.text}`);
       case "error":

@@ -138,13 +138,21 @@ class CampaignReceipts:
         if result.status != BackendStatus.COMPLETED and not receipt.get("recovered"):
             error = result.error or str(result.status)
             if receipt.get("overran_deadline"):
-                # The next supervision prompt asks for the checkpoint this turn did not return.
+                # The next supervision prompt asks for the checkpoint this turn did not return,
+                # or, if the provider never began it, simply asks for the review again.
                 history["overran_deadline"] = True
+                if result.runtime.get("never_started"):
+                    history["never_started"] = True
                 state.supervision_overruns += 1
                 if state.supervision_overruns == 1:
                     # Its conversation holds what it worked out: ask once more instead of
                     # stopping the whole team. A second overrun in a row pauses the run.
                     error = None
+            if self.coordinator.attempts.refused_length(run, receipt):
+                # The provider refused a continued hosted conversation's length: this agent's
+                # next call starts a new one (attempts.renew). A new one refused again pauses.
+                history["conversation_refused"] = True
+                error = None
             if receipt["role"] == "research" and result.status == BackendStatus.RATE_LIMITED:
                 # This seat's account reached its limit: it sits out, its words go to the
                 # supervisor as its signal, and the others go on. A supervisor's limit, or

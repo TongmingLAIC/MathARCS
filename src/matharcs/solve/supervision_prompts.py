@@ -58,7 +58,12 @@ def supervisor_prompt(run, attempt, config, board, workspace, root=None):
     )
     previous = next((h for h in reversed(run.native.history) if h.get("role") == "supervision"), None)
     correction = ""
-    if previous and previous.get("overran_deadline"):
+    if previous and previous.get("never_started"):
+        correction = (
+            "Your previous supervision call was never started by the provider before its "
+            "deadline, so this conversation holds nothing from it: do this review now.\n"
+        )
+    elif previous and previous.get("overran_deadline"):
         correction = (
             "Your previous supervision turn reached its deadline before it returned a checkpoint. "
             "What you established is in this conversation: return the checkpoint now from it, and "

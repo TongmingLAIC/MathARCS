@@ -15,6 +15,9 @@ from matharcs.storage.core import atomic_write, json_text
 from matharcs.telemetry.activity import ActivityReporter
 from matharcs.telemetry.search import queries_from_call
 
+# Provider answers worth reading again: throttled or temporarily failing, never a refusal.
+TRANSIENT_STATUS = {429, 500, 502, 503, 504}
+
 
 class ChatBackend:
     def __init__(self, config: BackendConfig):
@@ -70,6 +73,36 @@ class ChatBackend:
         if not isinstance(value, dict):
             raise ValueError("Responses API returned a non-object response")
         return value
+
+    def _retrieve(self, client, identifier, directory, deadline, cancelled):
+        """Read a submitted response again; None once out of time or cancelled.
+
+        Reading creates no work, so a read the network or a busy provider failed is retried,
+        backing off, until the call's own deadline. Only creation is never retried. Each
+        failed read is recorded beside the attempt.
+        """
+        wait = self.config.chat.poll_interval_seconds
+        while True:
+            try:
+                return self._request(client, "GET", f"responses/{identifier}", deadline)
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code not in TRANSIENT_STATUS:
+                    raise
+                failure = f"HTTP {error.response.status_code}"
+            except httpx.TransportError as error:
+                failure = type(error).__name__
+            except TimeoutError:
+                return None
+            with (directory / "retrieval-errors.jsonl").open("a") as log:
+                log.write(json.dumps({"at": time.time(), "error": failure}) + "\n")
+            wait = min(max(wait * 2, 1.0), 30.0)
+            end = time.monotonic() + wait
+            if end >= deadline:
+                return None
+            while time.monotonic() < end:
+                if cancelled():
+                    return None
+                time.sleep(0.1)
 
     def _refusal(self, response) -> str:
         """Why the provider refused, in its own words when it gave a standard error object.
@@ -192,6 +225,7 @@ class ChatBackend:
         identifier = self._response_id(response)
         activity = ActivityReporter(directory)
         activity.response(response)
+        started = response.get("status") != "queued"
         while response.get("status") in {"queued", "in_progress"}:
             if cancelled() or time.monotonic() >= deadline:
                 # Cancellation is also needed server-side; closing HTTP alone does not stop work.
@@ -213,14 +247,22 @@ class ChatBackend:
                 time.sleep(min(0.1, max(0, end - time.monotonic())))
             if cancelled() or time.monotonic() >= deadline:
                 continue
-            response = self._request(client, "GET", f"responses/{identifier}", deadline)
+            retrieved = self._retrieve(client, identifier, directory, deadline, cancelled)
+            if retrieved is None:
+                continue  # Out of time or cancelled: the loop cancels it server-side.
+            response = retrieved
             if self._response_id(response) != identifier:
                 raise ValueError(
                     "Responses API returned a different response; refusing to mix context"
                 )
             self._save(directory, response)
             activity.response(response)
-        return self._result(response, directory, on_session)
+            started = started or response.get("status") != "queued"
+        result = self._result(response, directory, on_session)
+        if not started and response.get("status") == "cancelled":
+            # The provider never began it: no work was done, and none is lost by asking again.
+            result.runtime["never_started"] = True
+        return result
 
     def invoke_native(
         self,
@@ -304,7 +346,9 @@ class ChatBackend:
                         and not cancelled()
                         and time.monotonic() < deadline
                     ):
-                        response = self._request(client, "GET", f"responses/{identifier}", deadline)
+                        response = self._retrieve(
+                            client, identifier, directory, deadline, cancelled
+                        ) or response
                         if self._response_id(response) != identifier:
                             raise ValueError("Responses API returned a different response")
                         self._save(directory, response)
@@ -380,10 +424,12 @@ class ChatBackend:
                 not recover and response is None
                 and isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
             )
+            # A ValueError is MathARCS's own check of saved state; its reason says what to look at.
+            reason = f": {str(error)[:200]}" if isinstance(error, ValueError) and str(error) else ""
             return BackendResult(
                 BackendStatus.FAILED,
                 invoked=submitted and not not_submitted,
                 pending=submitted and not not_submitted,
                 runtime={"creation_status": "not_submitted"} if not_submitted else {},
-                error=f"Chat API {type(error).__name__}; artifacts preserved; no automatic retry",
+                error=f"Chat API {type(error).__name__}{reason}; artifacts preserved; no automatic retry",
             )

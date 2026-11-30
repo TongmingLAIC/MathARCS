@@ -54,13 +54,21 @@ def resumed_input(backend, directory, session_id, prompt):
         raise ValueError("Tool child outcome is unresolved; recover its existing attempt")
     outputs = request.get("input")
     call_ids = [call.get("call_id") for call in calls]
-    if (request.get("previous_response_id") != session_id or not isinstance(outputs, list)
+    # A person's messages may have gone with the tool results (messages.json names them). The
+    # cancelled child that carried them is dropped, so they go again with the same results.
+    carried_path = continuation / "messages.json"
+    carried = json.loads(carried_path.read_text()) if carried_path.is_file() else []
+    results = outputs[:len(calls)] if isinstance(outputs, list) else None
+    messages = outputs[len(calls):] if isinstance(outputs, list) else None
+    if (request.get("previous_response_id") != session_id or results is None
             or not all(isinstance(item, dict) and item.get("type") == "function_call_output"
-                       and isinstance(item.get("output"), str) for item in outputs)
-            or [item.get("call_id") for item in outputs] != call_ids
-            or len(set(call_ids)) != len(call_ids)):
+                       and isinstance(item.get("output"), str) for item in results)
+            or [item.get("call_id") for item in results] != call_ids
+            or len(set(call_ids)) != len(call_ids)
+            or not isinstance(carried, list) or len(messages) != len(carried)
+            or not all(person_message(item) for item in messages)):
         raise ValueError("Saved tool outputs do not match the completed parent")
-    for call, output in zip(calls, outputs, strict=True):
+    for call, output in zip(calls, results, strict=True):
         saved = json.loads((previous / "tool-results" /
                             f"{digest(session_id + ':' + call['call_id'])}.json").read_text())
         if (saved.get("call_sha256") != digest(json_text(call))
@@ -69,9 +77,19 @@ def resumed_input(backend, directory, session_id, prompt):
     atomic_write(directory / "resumed-tool-context.json", json_text({
         "previous_response_id": session_id, "cancelled_child_id": latest["id"],
         "child_status": latest["status"], "source_attempt": str(previous.relative_to(root)),
-        "call_ids": call_ids, "tools_reexecuted": False,
+        "call_ids": call_ids, "tools_reexecuted": False, "messages_replayed": carried,
     }))
     return [*outputs, {"role": "user", "content": prompt}]
+
+
+def person_message(item):
+    """The exact shape in which a person's message joins a tool continuation."""
+    if not isinstance(item, dict) or set(item) != {"type", "role", "content"}:
+        return False
+    content = item["content"]
+    return (item["type"] == "message" and item["role"] == "user" and isinstance(content, list)
+            and len(content) == 1 and isinstance(content[0], dict) and set(content[0]) == {"type", "text"}
+            and content[0]["type"] == "input_text" and isinstance(content[0]["text"], str))
 
 
 def steered(directory) -> set:

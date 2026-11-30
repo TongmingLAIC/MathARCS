@@ -22,6 +22,7 @@ from matharcs.solve.coordination_policy import view as policy_view
 from matharcs.solve.dispatch import (
     complete_claim_pending,
     continuation_reason,
+    holding_for_claim,
     queue_continuations,
 )
 from matharcs.solve.routes import agent_name, team_of
@@ -75,6 +76,7 @@ class SolveCampaign:
         )
         workspace = self.coordinator.path(run, attempt["workspace"])
         board.project(workspace)
+        self.coordinator.attempts.renew(run, "supervision")
         prompt = supervisor_prompt(run, attempt, config, board, workspace, self.store.root)
         prompt += messages.for_prompt(self.store.run_dir(run.id), run, attempt)
         if closing:
@@ -88,6 +90,8 @@ class SolveCampaign:
         attempt["dispatch_reason"] = reason
         workspace = self.coordinator.path(run, attempt["workspace"])
         board.project(workspace)
+        # Before the prompt: a new hosted conversation imports the seat's saved answers.
+        self.coordinator.attempts.renew(run, "research", worker.id)
         prompt = self.coordinator.researcher_prompt(run, worker, attempt, config, board)
         prompt += (
             "\nYour return is a signal to the supervisor. If this route stalls, record what was "
@@ -235,8 +239,11 @@ class SolveCampaign:
                         )
                         futures[future] = attempt
                         active_supervisor = True
-                    if not closing and state.decisions and not complete_claim_pending(run):
-                        queue_continuations(run, config)
+                    # With the full budget an acceptance does not end the run, so seats keep
+                    # working while a complete claim waits for its review.
+                    keep_researching = self.receipts.keep_researching(run, config)
+                    if not closing and state.decisions and not holding_for_claim(run, keep_researching):
+                        queue_continuations(run, config, keep_researching)
                         for identifier in list(state.dispatch):
                             if len(futures) >= settings.invocation_limit:
                                 break

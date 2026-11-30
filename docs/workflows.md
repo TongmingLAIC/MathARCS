@@ -37,7 +37,8 @@ not the end of the task. The supervisor reviews when a complete claim arrives, w
 has new theorems, and at a regular interval. The controller, not the supervisor, enforces
 that:
 
-- every complete claim is reviewed before more work is assigned;
+- every complete claim is reviewed before more work is assigned (with `--full-budget`, where an
+  acceptance does not end the run, idle seats go on meanwhile; the claim is still reviewed);
 - a review names the exact candidate version (SHA-256) it read;
 - only a candidate that itself claims full scope with no remaining obligations can be
   accepted, and only when every board theorem it relies on is accepted and unchallenged;

@@ -3,6 +3,11 @@
 from matharcs.models import SolveGroup, SolveWorker
 
 
+def seat_worker(position, slot):
+    """The conversation ID of a team's seat: the first seat is the primary."""
+    return "primary" if position == 0 else f"slot-{slot.id}"
+
+
 def selected_workers(run, config, slots):
     """Clamp a saved plan to current budgets while retaining inactive conversations."""
     team, settings = run.native.solve_team, config.team(run.workflow)
@@ -18,9 +23,7 @@ def selected_workers(run, config, slots):
             if len(selected) >= min(settings.parallel_agents or 1, slots):
                 break
             slot = settings.agent_slots[len(selected)] if settings.agent_slots else None
-            identifier = (
-                "primary" if not selected else f"slot-{slot.id}" if slot else f"{group.id}-{index + 1}"
-            )
+            identifier = seat_worker(len(selected), slot) if slot or not selected else f"{group.id}-{index + 1}"
             # Preserve every conversation even when a group is temporarily inactive.
             worker = team.workers.get(identifier) or SolveWorker(
                 id=identifier,
@@ -47,14 +50,19 @@ def complete_claim_pending(run):
     return any(s["status"] == "claimed_complete" for s in pending_signals(run))
 
 
-def queue_continuations(run, config):
+def holding_for_claim(run, keep_researching):
+    """Research waits for the review of a complete claim only when accepting it ends the run."""
+    return complete_claim_pending(run) and not keep_researching
+
+
+def queue_continuations(run, config, keep_researching=False):
     """Allow one extra attempt per worker ahead of review, never an unbounded retry loop.
 
     The current plan determines capacity/identity only. A worker chooses its own
     mathematical route and declares it on the board. No additional seats/accounts.
     """
     team, state = run.native.solve_team, run.native.solve_team.campaign
-    if not state.decisions or state.closed or complete_claim_pending(run):
+    if not state.decisions or state.closed or holding_for_claim(run, keep_researching):
         return
     busy = {a["worker_id"] for a in team.active_attempts}
     pending = pending_signals(run)

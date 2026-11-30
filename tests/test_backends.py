@@ -64,6 +64,15 @@ else:
     total = (json.loads(record.read_text().splitlines()[-1])['payload']['info']['total_token_usage']
              if record.exists() else {'input_tokens':0,'output_tokens':0,'cached_input_tokens':0})
     print(json.dumps({'type':'thread.started','thread_id':session}), flush=True)
+    if behavior == 'spend_then_slow':
+        # Codex reports the thread's running total as it goes; then the turn is cut short.
+        total = {key: total[key] + value for key, value in
+                 {'input_tokens':17,'output_tokens':5,'cached_input_tokens':3}.items()}
+        with record.open('a') as stream:
+            stream.write(json.dumps({'type':'event_msg','payload':{'type':'token_count',
+                         'info':{'total_token_usage':total}}}) + '\n')
+        print(json.dumps({'type':'matharcs.token_usage','usage':total}), flush=True)
+        time.sleep(20)
     milestone = Path.cwd() / 'submissions' / (fields.get('task_id', 'task') + '.json')
     milestone.parent.mkdir(exist_ok=True)
     milestone.write_text(json.dumps(dict(fields, kind='progress', summary='A visible mathematical observation.')))

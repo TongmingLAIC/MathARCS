@@ -997,3 +997,30 @@ def test_a_supervision_block_opened_in_the_prompts_own_words_does_not_pause_the_
     engine, run = setup(store, Worded())
     finished = engine.drive(run.id)
     assert finished.state == State.COMPLETED, finished.last_error
+
+
+@pytest.mark.parametrize("full_budget", [True, False])
+def test_seats_keep_working_while_a_complete_claim_awaits_review_only_on_the_full_budget(store, full_budget):
+    """Accepting a claim ends an ordinary run, so research waits for that review. With the full
+    budget the run goes on after an acceptance anyway, and an idle seat must not wait for it."""
+    peer_resumed, observed = threading.Event(), []
+
+    def research(backend, author, workspace, kwargs, turn):
+        if author != "primary" and sum(c["author"] == author for c in backend.calls) == 2:
+            peer_resumed.set()
+
+    def supervision(backend, payload, context, kwargs):
+        if payload["solution_reviews"] and not observed:
+            # The first review of the claims: does the idle peer go on meanwhile?
+            observed.append(peer_resumed.wait(3 if full_budget else 0.5))
+
+    backend = CampaignBackend(agents=2, research=research, supervision=supervision)
+    engine, created = setup(store, backend, parallel=2, calls=8)
+    created.config["budget"]["solve_until_budget_exhausted"] = full_budget
+    store.save(created, "test_full_budget")
+    run = engine.drive(created.id)
+    assert run.state == State.COMPLETED, run.last_error
+    assert observed == [full_budget]
+    continued = [h for h in run.native.history
+                 if h.get("dispatch_reason") == "autonomous_continuation_while_review_pending"]
+    assert bool(continued) == full_budget

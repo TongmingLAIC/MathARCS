@@ -72,6 +72,11 @@ uses the first agent in the pool, and the browser asks you to choose.
 - **Supervisor.** By default seat 1's agent supervises in a separate conversation, between
   its own research turns, so no extra call runs at the same time. A dedicated supervisor has
   its own connection and can review while every seat is busy (one more simultaneous call).
+- **Responses API conversations start over.** Codex compacts a long conversation itself; a
+  hosted one is reread in full by every reply. Once a reply read 500,000 input tokens, or the
+  provider refuses the conversation's length, that agent's next call starts a new
+  conversation: each supervision prompt is a full snapshot, and a seat's new conversation
+  imports its saved answers. A refused continuation does not pause the run.
 - **`--model` / `--reasoning-effort`** override every selected agent for that run only —
   convenient for changing exactly one variable between two runs.
 

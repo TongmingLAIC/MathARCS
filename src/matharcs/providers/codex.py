@@ -254,8 +254,9 @@ class NativeWorkBackend(WorkBackend):
                     on_session(value)  # Commit immediately, even if the turn is later interrupted.
                 if kind == "turn.completed":
                     completed = True
+                if kind in ("turn.completed", "turn.interrupted", "turn.failed") and event.get("usage"):
                     usage.clear()  # Codex reports the session's running total, not a turn's share.
-                    for key, value in (event.get("usage") or {}).items():
+                    for key, value in event["usage"].items():
                         if isinstance(value, int) and value >= 0:
                             usage[key] = value
                 if kind in ("error", "turn.failed"):

@@ -94,6 +94,24 @@ def test_a_message_offered_after_the_turn_ends_is_left_for_the_next_turn(tmp_pat
     assert not (tmp_path / "attempt" / "steer.jsonl").exists()
 
 
+def test_an_interrupted_turn_keeps_the_usage_codex_reported(tmp_path, monkeypatch):
+    monkeypatch.setenv("MATHARCS_FAKE_BEHAVIOR", "spend_then_slow")
+    backend = NativeWorkBackend(BackendConfig(codex_command=stand_in(tmp_path)), root=tmp_path)
+    started, sessions = time.monotonic(), []
+    first = backend.invoke_native("Prove it.", tmp_path / "first", tmp_path / "workspace", 30,
+                                  cancelled=lambda: time.monotonic() - started > 2, on_session=sessions.append)
+    assert first.status == BackendStatus.INTERRUPTED
+    assert first.usage == {"input_tokens": 17, "output_tokens": 5, "cached_input_tokens": 3}
+    assert first.runtime["usage_scope"] == "first_session_turn"
+    # Resumed and cut short again: only this turn's share of the running total is charged.
+    started = time.monotonic()
+    again = backend.invoke_native("Go on.", tmp_path / "again", tmp_path / "workspace", 30,
+                                  session_id=sessions[-1], cancelled=lambda: time.monotonic() - started > 2)
+    assert again.status == BackendStatus.INTERRUPTED
+    assert again.usage == {"input_tokens": 17, "output_tokens": 5, "cached_input_tokens": 3}
+    assert again.runtime["usage_scope"] == "session_cumulative_delta"
+
+
 def test_a_refusal_before_the_turn_starts_is_a_failure_in_codexs_words(tmp_path, monkeypatch):
     monkeypatch.setenv("MATHARCS_FAKE_BEHAVIOR", "refuse_thread")
     backend = NativeWorkBackend(BackendConfig(codex_command=stand_in(tmp_path)), root=tmp_path)

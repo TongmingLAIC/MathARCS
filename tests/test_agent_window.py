@@ -95,6 +95,55 @@ def test_a_hosted_turn_is_rebuilt_from_its_saved_responses(tmp_path):
         ("reasoning", "Plan the induction."), ("tool", "board text"), ("message", "Done.")]
 
 
+def person(text):
+    return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+
+
+def test_a_hosted_turn_keeps_every_call_and_shows_each_persons_message(tmp_path):
+    directory = tmp_path / "attempt"
+    saved = directory / "tool-responses"
+    saved.mkdir(parents=True)
+
+    def call(identifier, created, call_id):
+        return {"id": identifier, "status": "completed", "created_at": created, "output": [
+            {"type": "function_call", "id": f"fc-{call_id}", "call_id": call_id, "name": "solve_board_read",
+             "arguments": "{}"}]}
+
+    # Each reply is saved when created (queued, nothing yet) and again once polled (complete).
+    for parent, child, created, call_id, told in (("resp_1", "resp_2", 1, "call_1", []),
+                                                    ("resp_2", "resp_3", 2, "call_2", ["Check n = 1 too."])):
+        (saved / f"{parent}.json").write_text(json.dumps(call(parent, created, call_id)))
+        continuation = directory / "tool-continuations" / parent
+        continuation.mkdir(parents=True)
+        (continuation / "request.json").write_text(json.dumps({"previous_response_id": parent, "input": [
+            {"type": "function_call_output", "call_id": call_id, "output": f"result {call_id}"},
+            *map(person, told)]}))
+        (continuation / "response.json").write_text(json.dumps({"id": child, "status": "queued", "output": []}))
+    (directory / "response.json").write_text(json.dumps({"id": "resp_3", "status": "completed", "created_at": 3,
+        "output": [{"type": "message", "id": "m", "content": [{"type": "output_text", "text": "Done."}]}]}))
+    # This turn resumed a cut-short one: what went with the cancelled reply is sent again first.
+    (directory / "request.json").write_text(json.dumps({"previous_response_id": "resp_0", "input": [
+        {"type": "function_call_output", "call_id": "call_0", "output": "earlier"}, person("Say which method."),
+        {"role": "user", "content": "Continue."}]}))
+    entries = agent_window.response_entries(directory)
+    assert [(e["type"], e.get("output") or e.get("text"), e.get("replayed", False)) for e in entries] == [
+        ("user", "Say which method.", True), ("tool", "result call_1", False), ("tool", "result call_2", False),
+        ("user", "Check n = 1 too.", False), ("message", "Done.", False)]
+
+
+def test_a_seat_that_has_not_worked_yet_has_a_window(tmp_path):
+    store, config = Store(tmp_path), load_config(tmp_path)
+    team = Orchestrator(store, TeamBackend())
+    problem = Problem(id="identity", title="Identity", statement=STATEMENT)
+    run = team.create(config, problem, workflow=Workflow.SOLVE, agents=["default", "default"])
+    windows = AgentWindows(store)
+    seats = {seat["id"]: seat for seat in windows.seats(run.id)["seats"]}
+    assert set(seats) == {"primary", "slot-default-2", "supervisor"}
+    assert seats["slot-default-2"]["state"] == "idle" and seats["slot-default-2"]["turns"] == 0
+    # A message can wait there for its first prompt.
+    assert windows.send(run.id, "slot-default-2", "Start from small cases.")["seat"] == "slot-default-2"
+
+
 def test_the_workspace_is_browsed_without_following_links_or_leaving_it(tmp_path, monkeypatch):
     root = tmp_path / "workspace"
     (root / "notes").mkdir(parents=True)

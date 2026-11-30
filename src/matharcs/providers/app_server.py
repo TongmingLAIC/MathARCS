@@ -95,11 +95,14 @@ class Translator:
                     "item": exec_item(params["item"])}
         if method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            # A turn cut short or failed still spent what Codex last reported for the thread.
+            usage = {"usage": dict(self.usage)} if self.usage else {}
             if turn.get("status") == "completed":
-                return {"type": "turn.completed", **({"usage": dict(self.usage)} if self.usage else {})}
+                return {"type": "turn.completed", **usage}
             if turn.get("status") == "failed":
-                return {"type": "turn.failed", "error": turn.get("error") or {"message": "Codex reported a failed turn"}}
-            return {"type": "turn.interrupted"}
+                return {"type": "turn.failed", "error": turn.get("error") or {"message": "Codex reported a failed turn"},
+                        **usage}
+            return {"type": "turn.interrupted", **usage}
         if method == "error":
             error = params.get("error") if isinstance(params.get("error"), dict) else {}
             # A retried stream error is progress, not the turn's failure.

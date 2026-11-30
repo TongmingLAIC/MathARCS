@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 
 import httpx
 import pytest
@@ -12,8 +13,10 @@ from typer.testing import CliRunner
 from matharcs.cli import app
 from matharcs.config import Config
 from matharcs.models import Level, OpenStatus, Problem, Run, State, Workflow
+from matharcs.providers.base import BackendStatus
 from matharcs.providers.chat import ChatBackend
 from matharcs.runtime.orchestrator import Orchestrator
+from matharcs.solve.attempts import CONVERSATION_TOKENS
 from matharcs.storage.core import Store
 
 WORKFLOWS = [Workflow.FIND, Workflow.SOLVE]
@@ -412,7 +415,8 @@ def test_pending_response_recovers_without_duplicate_creation(store, chat_config
             return httpx.Response(200, json=response("resp_recover", prompt, status="queued"))
         if failure[0]:
             failure[0] = False
-            raise httpx.ReadError("connection lost")
+            # A read that is not merely slow or dropped leaves the call to recovery.
+            return httpx.Response(200, json=["not a response object"])
         return httpx.Response(200, json=response("resp_recover", saved["prompt"]))
 
     requests = api(serve)
@@ -472,9 +476,14 @@ def test_preconnection_receipt_with_continuation_evidence_stays_unknown(
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
-def test_connect_failure_during_poll_recovers_existing_response(store, chat_config, api, workflow):
+@pytest.mark.parametrize("failure", [
+    lambda request: (_ for _ in ()).throw(httpx.ConnectError("poll connection failed", request=request)),
+    lambda request: (_ for _ in ()).throw(httpx.ReadTimeout("poll read timed out", request=request)),
+    lambda request: httpx.Response(503, json={"error": {"message": "busy"}}),
+], ids=["connect", "read_timeout", "busy"])
+def test_a_failed_read_of_a_submitted_response_is_read_again(store, chat_config, api, workflow, failure):
     saved = {}
-    failure = [True]
+    failures = [True]
 
     def serve(request):
         if request.method == "POST":
@@ -483,18 +492,105 @@ def test_connect_failure_during_poll_recovers_existing_response(store, chat_conf
                 return httpx.Response(200, json=response(f"resp_later_{len(requests)}", prompt))
             saved["prompt"] = prompt
             return httpx.Response(200, json=response("resp_connected", prompt, status="queued"))
-        if failure[0]:
-            failure[0] = False
-            raise httpx.ConnectError("poll connection failed", request=request)
+        if failures.pop() if failures else False:
+            return failure(request)
         return httpx.Response(200, json=response("resp_connected", saved["prompt"]))
 
     requests = api(serve)
     engine = Orchestrator(store)
     run = engine.drive(start(engine, chat_config, workflow).id)
-    assert unresolved(run) and run.iteration == 0
-    run = engine.resume(run.id)
-    assert run.state == State.COMPLETED and run.iteration == CALLS[workflow]
+    # Reading creates no work: the read is retried within the call, never the creation.
+    assert run.state == State.COMPLETED and run.iteration == CALLS[workflow] and not unresolved(run)
     assert [r.method for r in requests] == ["POST", "GET", "GET"] + ["POST"] * (CALLS[workflow] - 1)
+    logged = list(store.run_dir(run.id).glob("tasks/*/*/retrieval-errors.jsonl"))
+    assert len(logged) == 1 and len(logged[0].read_text().splitlines()) == 1
+
+
+def test_a_refused_read_is_not_retried(tmp_path, chat_config, api):
+    def serve(request):
+        if request.method == "POST":
+            return httpx.Response(200, json=response("resp_gone", "x", status="queued"))
+        return httpx.Response(404, json={"error": {"message": "No response found"}})
+
+    requests = api(serve)
+    result = ChatBackend(chat_config.backend).invoke_native("research", tmp_path / "attempt", tmp_path, 20)
+    assert result.status == BackendStatus.FAILED and result.pending
+    assert [r.method for r in requests] == ["POST", "GET"]
+
+
+def test_reads_that_keep_failing_end_at_the_calls_deadline(tmp_path, chat_config, api):
+    def serve(request):
+        if request.url.path.endswith("/cancel"):
+            return httpx.Response(200, json=response("resp_stuck", "x", status="cancelled"))
+        if request.method == "POST":
+            return httpx.Response(200, json=response("resp_stuck", "x", status="queued"))
+        raise httpx.ReadTimeout("poll read timed out", request=request)
+
+    requests = api(serve)
+    started = time.monotonic()
+    result = ChatBackend(chat_config.backend).invoke_native("research", tmp_path / "attempt", tmp_path, 3)
+    assert time.monotonic() - started < 6
+    assert result.status != BackendStatus.COMPLETED
+    assert requests[-1].url.path.endswith("/cancel")
+    # Every read failed, so nothing shows the provider began it.
+    assert result.runtime.get("never_started")
+
+
+@pytest.mark.parametrize("began", [False, True])
+def test_a_supervision_call_the_provider_never_began_is_simply_asked_again(store, chat_config, api, began):
+    """A call left queued past its deadline did no work: the team goes on, and the next
+    supervision prompt asks for the review itself rather than for a lost checkpoint."""
+    chat_config.solve.supervisor_timeout_seconds = 1.5
+    prompts = []
+
+    def serve(request):
+        if request.url.path.endswith("/cancel"):
+            return httpx.Response(200, json=response("resp_stuck", prompts[0], status="cancelled"))
+        if request.method == "GET":
+            return httpx.Response(200, json=response(
+                "resp_stuck", prompts[0], status="in_progress" if began else "queued"))
+        prompts.append(json.loads(request.content)["input"])
+        if len(prompts) == 1:
+            return httpx.Response(200, json=response("resp_stuck", prompts[0], status="queued"))
+        return httpx.Response(200, json=response(f"resp_{len(prompts)}", prompts[-1]))
+
+    api(serve)
+    engine = Orchestrator(store)
+    run = engine.drive(start(engine, chat_config, Workflow.SOLVE).id)
+    assert run.state == State.COMPLETED, run.last_error
+    first = run.native.history[0]
+    assert first["role"] == "supervision" and first["overran_deadline"] is True
+    assert bool(first.get("never_started")) == (not began)
+    retry = next(p for p in prompts[1:] if "Task: SOLVE global supervision" in str(p))
+    assert ("never started by the provider" in str(retry)) == (not began)
+    assert ("reached its deadline before it returned a checkpoint" in str(retry)) == began
+
+
+def test_a_supervision_call_read_back_on_resume_that_reaches_its_deadline_does_not_pause(store, chat_config, api):
+    chat_config.solve.supervisor_timeout_seconds = 1.5
+    prompts, reads = [], []
+
+    def serve(request):
+        if request.url.path.endswith("/cancel"):
+            return httpx.Response(200, json=response("resp_stuck", prompts[0], status="cancelled"))
+        if request.method == "GET":
+            reads.append(request)
+            if len(reads) == 1:  # An unusable answer leaves the call to recovery.
+                return httpx.Response(200, json=["not a response object"])
+            return httpx.Response(200, json=response("resp_stuck", prompts[0], status="queued"))
+        prompts.append(json.loads(request.content)["input"])
+        if len(prompts) == 1:
+            return httpx.Response(200, json=response("resp_stuck", prompts[0], status="queued"))
+        return httpx.Response(200, json=response(f"resp_{len(prompts)}", prompts[-1]))
+
+    api(serve)
+    engine = Orchestrator(store)
+    run = engine.drive(start(engine, chat_config, Workflow.SOLVE).id)
+    assert run.state == State.PAUSED and unresolved(run)
+    run = engine.resume(run.id)
+    assert run.state == State.COMPLETED, run.last_error
+    first = run.native.history[0]
+    assert first["overran_deadline"] is True and first["never_started"] is True
 
 
 def test_ctrl_c_cancels_remote_work(store, chat_config, api):
@@ -578,7 +674,8 @@ def test_stop_cancels_a_detached_background_request(store, chat_config, api):
                 200, json=response("resp_detached", saved["prompt"], status="cancelled")
             )
         if request.method == "GET":
-            raise httpx.ReadError("Connection lost while the server is still running")
+            # Not a dropped read (that is read again): an answer MathARCS cannot use.
+            return httpx.Response(200, json=["not a response object"])
         saved["prompt"] = json.loads(request.content)["input"]
         return httpx.Response(200, json=response("resp_detached", saved["prompt"], status="queued"))
 
@@ -737,3 +834,65 @@ def test_legacy_problem_database_migration_preserves_rows(tmp_path):
     reopened = Store(tmp_path)
     assert reopened.load_problem("first") == original
     assert reopened.load_problem("second") == second
+
+
+def renewals(store, run):
+    lines = (store.run_dir(run.id) / "events.jsonl").read_text().splitlines()
+    return [event for event in map(json.loads, lines) if event["event"] == "solve_conversation_renewed"]
+
+
+def test_hosted_conversations_start_over_once_a_reply_reads_too_much(store, chat_config, api):
+    verdicts = iter(["needs_work", "accepted"])
+
+    def serve(request):
+        prompt = json.loads(request.content)["input"]
+        reviewing = supervising(prompt) and embedded(prompt, "Evidence context (untrusted data):")["signals"]
+        body = response(f"resp_test_{len(requests)}", prompt, verdict=next(verdicts) if reviewing else "accepted")
+        if len(requests) in {1, 2}:  # the plan's and the first research turn's replies
+            body["usage"]["input_tokens"] = CONVERSATION_TOKENS
+        return httpx.Response(200, json=body)
+
+    requests = api(serve)
+    engine = Orchestrator(store)
+    run = engine.drive(engine.create(chat_config, problem(), workflow=Workflow.SOLVE).id)
+    assert run.state == State.COMPLETED and run.iteration == 5
+    payloads = [json.loads(r.content) for r in requests]
+    assert [supervising(p["input"]) for p in payloads] == [True, False, True, False, True]
+    # Both spent conversations start over; the small one goes on.
+    assert "previous_response_id" not in payloads[2] and "previous_response_id" not in payloads[3]
+    assert payloads[4]["previous_response_id"] == "resp_test_3"
+    # The seat's new conversation carries its earlier answer instead.
+    assert "Your earlier work, imported from saved answers" in payloads[3]["input"]
+    assert "Your earlier work" not in payloads[1]["input"]
+    assert [(e["role"], e["previous_task_id"] is not None) for e in renewals(store, run)] == [
+        ("supervision", True), ("research", True)]
+
+
+@pytest.mark.parametrize("refused_again", [False, True])
+def test_a_refused_conversation_length_starts_over_without_pausing(store, chat_config, api, refused_again):
+    def serve(request):
+        data = json.loads(request.content)
+        refused = len(requests) == 3 or (refused_again and len(requests) == 4)
+        if refused:  # the review: first in the long conversation, then in a new one
+            return httpx.Response(200, json={
+                "id": f"resp_test_{len(requests)}", "status": "failed", "output": [], "usage": None,
+                "error": {"type": "invalid_request_error", "code": "context_length_exceeded",
+                          "message": "Your input exceeds the context window of this model."}})
+        return httpx.Response(200, json=response(f"resp_test_{len(requests)}", data["input"]))
+
+    requests = api(serve)
+    engine = Orchestrator(store)
+    run = engine.drive(engine.create(chat_config, problem(), workflow=Workflow.SOLVE).id)
+    payloads = [json.loads(r.content) for r in requests]
+    assert payloads[2]["previous_response_id"] == "resp_test_1"
+    assert "previous_response_id" not in payloads[3]  # asked again, in a new conversation
+    assert [e["reason"] for e in renewals(store, run)] == ["the provider refused its length"]
+    refusals = [h for h in run.native.history if h.get("conversation_refused")]
+    assert len(refusals) == 1 and refusals[0]["role"] == "supervision"
+    if refused_again:
+        # Even a new conversation is too long for this model: that needs a person.
+        assert run.state == State.PAUSED and len(requests) == 4
+        assert "context_length_exceeded" in run.last_error
+    else:
+        assert run.state == State.COMPLETED and len(requests) == 4
+        assert run.candidates[0].level == Level.TEAM_ACCEPTED

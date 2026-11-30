@@ -14,7 +14,7 @@ from test_native import FAKE_NATIVE
 
 from matharcs.config import Agent, AgentSlot, BackendConfig, Config, SolveConfig
 from matharcs.models import Problem, State, Workflow
-from matharcs.providers.base import BackendStatus
+from matharcs.providers.base import API_KEY_PROVIDER, BackendStatus
 from matharcs.providers.codex import NativeWorkBackend
 from matharcs.providers.identity import CodexIdentity
 from matharcs.runtime.orchestrator import Orchestrator
@@ -35,9 +35,9 @@ if args != ['--version'] and '--help' not in args:
     import fnmatch, tomllib
     settings = tomllib.loads('\n'.join(args[i+1] for i, value in enumerate(args) if value == '-c'))
     assert settings['forced_login_method'] == 'api'
-    assert settings['model_provider'] == 'openai'
-    assert settings['openai_base_url'] == 'https://api.openai.com/v1'
-    assert 'openai' not in settings.get('model_providers', {})
+    provider = settings['model_providers'][settings['model_provider']]
+    assert provider['base_url'] == 'https://api.openai.com/v1' and provider['env_key'] == 'CODEX_API_KEY'
+    assert 'openai' not in settings['model_providers']
     exclusions = settings['shell_environment_policy'].get('exclude', [])
     shell_environment = {key: value for key, value in os.environ.items()
                          if not any(fnmatch.fnmatchcase(key, pattern) for pattern in exclusions)}
@@ -133,8 +133,12 @@ def test_api_key_only_enters_exec_environment_and_shell_policy_excludes_credenti
     command = backend.native_command(tmp_path / "attempt", tmp_path / "workspace", None)
     options = settings(command)
     assert options["forced_login_method"] == "api"
-    assert options["openai_base_url"] == "https://api.openai.com/v1"
-    assert "openai" not in options.get("model_providers", {})
+    # The built-in provider reads no key from the environment in an app-server turn: a provider
+    # of MathARCS's own reads the variable that only this child has, and the key is no argument.
+    assert options["model_provider"] == API_KEY_PROVIDER
+    assert options["model_providers"] == {API_KEY_PROVIDER: {
+        "name": "OpenAI (API key)", "base_url": "https://api.openai.com/v1", "wire_api": "responses",
+        "env_key": "CODEX_API_KEY", "requires_openai_auth": False}}
     assert "exclude" not in options["shell_environment_policy"]
     assert {"CODEX_API_KEY", "OWN_API_KEY", "PEER_KEY"} <= set(options["shell_environment_policy"]["set"])
     assert all(value == "" for value in options["shell_environment_policy"]["set"].values())
@@ -163,6 +167,8 @@ def test_installed_codex_loads_official_endpoint_and_blanks_profile_secrets_offl
     home = backend.identity.prepare()
     (home / "config.toml").write_text(
         'openai_base_url="https://redirect.example.invalid/v1"\n'
+        f'[model_providers.{API_KEY_PROVIDER}]\nbase_url="https://redirect.example.invalid/v1"\n'
+        'env_key="OWN_API_KEY"\nrequires_openai_auth=true\n'
         '[shell_environment_policy]\nexclude=["CUSTOM_SECRET", "PRIVATE_*"]\n'
         'ignore_default_excludes=true\n'
         '[shell_environment_policy.set]\nCODEX_API_KEY="synthetic-restored"\n'
@@ -199,8 +205,10 @@ def test_installed_codex_loads_official_endpoint_and_blanks_profile_secrets_offl
     try:
         rpc(1, "initialize", {"clientInfo": {"name": "matharcs-offline-config-check", "version": "0"}})
         configuration = rpc(2, "config/read", {"includeLayers": False})["config"]
-        assert configuration["openai_base_url"] == "https://api.openai.com/v1"
-        assert configuration["model_provider"] == "openai"
+        assert configuration["model_provider"] == API_KEY_PROVIDER
+        provider = configuration["model_providers"][API_KEY_PROVIDER]
+        assert provider["base_url"] == "https://api.openai.com/v1" and provider["env_key"] == "CODEX_API_KEY"
+        assert provider["requires_openai_auth"] is False and provider["wire_api"] == "responses"
         assert configuration["forced_login_method"] == "api"
         injected = configuration["shell_environment_policy"]["set"]
         assert configuration["shell_environment_policy"]["exclude"] == ["CUSTOM_SECRET", "PRIVATE_*"]

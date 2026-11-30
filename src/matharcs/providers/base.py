@@ -92,6 +92,10 @@ def resolve_codex(
     raise CodexCLIError(failure)
 
 
+# The model provider an API-key Codex session uses (see authentication_overrides).
+API_KEY_PROVIDER = "matharcs_openai_api_key"
+
+
 class WorkBackend:
     """Isolated Codex CLI account, environment and authentication shared by Codex transports."""
 
@@ -185,6 +189,17 @@ class WorkBackend:
             "forced_login_method": "api" if self.config.codex_auth == "api_key" else "chatgpt",
             "model_provider": "openai",
         }
+        if self.config.codex_auth == "api_key":
+            # The built-in provider authenticates only from a stored login; `CODEX_API_KEY` is
+            # read by `codex exec` alone, so an app-server turn would send no key. A provider of
+            # MathARCS's own reads it from this child's environment: never stored, never an
+            # argument. Every field is set, so no configuration layer can redirect it.
+            settings["model_provider"] = API_KEY_PROVIDER
+            for field, value in {
+                "name": "OpenAI (API key)", "base_url": "https://api.openai.com/v1",
+                "wire_api": "responses", "env_key": "CODEX_API_KEY", "requires_openai_auth": False,
+            }.items():
+                settings[f"model_providers.{API_KEY_PROVIDER}.{field}"] = value
         result = [item for key, value in settings.items() for item in ("-c", f"{key}={json.dumps(value)}")]
         # Codex applies `set` after `exclude`, and its layered TOML merge does not
         # clear existing entries with set={}. Blank these specific entries so a
@@ -192,8 +207,4 @@ class WorkBackend:
         # settings, including exclusions for additional user-managed secrets.
         for name in credentials:
             result.extend(["-c", f'shell_environment_policy.set.{name}=""'])
-        if self.config.codex_auth == "api_key":
-            # The built-in provider has reserved routing/authentication settings;
-            # overriding model_providers.openai is rejected by current Codex.
-            result.extend(["-c", 'openai_base_url="https://api.openai.com/v1"'])
         return result

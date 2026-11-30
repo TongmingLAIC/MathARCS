@@ -94,7 +94,8 @@ def test_unknown_tool_continuation_never_reposts_or_republishes(store, monkeypat
     assert len(calls) == 2 and len(board.messages()) == 1
 
 
-@pytest.mark.parametrize("resume_state", ["cancelled", "in_progress", "changed_route", "changed_output"])
+@pytest.mark.parametrize("resume_state", ["cancelled", "with_message", "in_progress", "changed_route",
+                                          "changed_output", "changed_message"])
 def test_resume_after_cancelled_tool_child_retains_outputs_without_reexecution(store, monkeypatch, resume_state):
     backend, board, workspace, _ = backend_with_tools(store, monkeypatch)
     root = store.run_dir(board.run_id)
@@ -128,15 +129,24 @@ def test_resume_after_cancelled_tool_child_retains_outputs_without_reexecution(s
         assert data["input"][0]["type"] == "function_call_output"
         assert data["input"][0]["call_id"] == "call_publish"
         assert json.loads(data["input"][0]["output"])["key"] == "researcher:identity"
-        assert data["input"][1] == {"role": "user", "content": "Continue the same research"}
+        # A person's message that went with the cancelled child goes again, in its place.
+        assert data["input"][1:] == [*sent, {"role": "user", "content": "Continue the same research"}]
         return httpx.Response(200, json=response("resp_final", [{"type": "message", "content": [
             {"type": "output_text", "text": "Continued with the original tool results."}]}]))
 
     monkeypatch.setattr(backend, "_client", lambda: httpx.Client(
         transport=httpx.MockTransport(serve), base_url="https://api.example/"))
+    message = {"id": "msg-person", "text": "Say which method you chose."}
+    with_message = resume_state in {"with_message", "changed_message"}
+    sent = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": message["text"]}]}
+            ] if with_message else []
     interrupted = backend.invoke_native("Research", first, workspace, 5,
-                                        cancelled=lambda: len(requests) >= 2, on_session=sessions.append)
+                                        cancelled=lambda: len(requests) >= 2, on_session=sessions.append,
+                                        steering=lambda: [message] if with_message else [])
     assert interrupted.status == BackendStatus.INTERRUPTED and not interrupted.pending
+    if with_message:
+        carried = json.loads((first / "tool-continuations/resp_parent/request.json").read_text())["input"]
+        assert carried[1:] == sent and (first / "steer.jsonl").is_file()
     assert sessions[-1] == "resp_parent"
     assert executed == ["solve_board_publish"] and len(board.messages()) == 1
     if resume_state == "changed_route":
@@ -150,16 +160,22 @@ def test_resume_after_cancelled_tool_child_retains_outputs_without_reexecution(s
         saved = json.loads(path.read_text())
         saved["input"][0]["output"] = '{"forged": true}'
         path.write_text(json.dumps(saved))
+    elif resume_state == "changed_message":
+        (first / "tool-continuations/resp_parent/messages.json").write_text("[]")
     continued = backend.invoke_native("Continue the same research", second, workspace, 5,
                                       session_id=sessions[-1])
     assert executed == ["solve_board_publish"] and len(board.messages()) == 1
-    if resume_state == "cancelled":
+    if resume_state in {"cancelled", "with_message"}:
         assert continued.status == BackendStatus.COMPLETED and len(requests) == 4
         replay = json.loads((second / "resumed-tool-context.json").read_text())
         assert replay["tools_reexecuted"] is False
+        assert replay["messages_replayed"] == (["msg-person"] if with_message else [])
     else:
         assert continued.status == BackendStatus.FAILED and len(requests) == 3
         assert not continued.invoked and not continued.pending
+        reason = {"in_progress": "unresolved", "changed_route": "different worker or pinned route",
+                  "changed_output": "Saved tool result changed", "changed_message": "do not match"}
+        assert reason[resume_state] in continued.error  # the error names its reason
 
 
 def test_tools_are_run_scoped_and_cannot_read_arbitrary_files(store, monkeypatch):

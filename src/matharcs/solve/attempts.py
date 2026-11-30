@@ -27,6 +27,31 @@ from matharcs.solve.contracts import Supervision
 from matharcs.solve.routes import attempt_config, route_fingerprint, route_metadata, team_of
 from matharcs.storage.core import atomic_write, json_text, safe_path
 
+# A hosted (Responses API) conversation has no compaction: every reply rereads all of it. Once
+# one reply read this many input tokens, or the provider refused the conversation's length, the
+# agent's next call starts a new conversation. Solve prompts carry what it needs: each
+# supervision prompt is a full snapshot, and a seat's new conversation imports its saved answers.
+# The limit sits well below where a provider refused (about 850k) yet lets a conversation run
+# several calls: a fresh supervision call already reads 100-170k, and continuing is mostly cached.
+CONVERSATION_TOKENS = 500_000
+
+
+def conversation_end(path) -> str | None:
+    """Why the hosted conversation that a saved response belongs to should not go on, if so."""
+    try:
+        response = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(response, dict):
+        return None
+    error = response.get("error") if isinstance(response.get("error"), dict) else {}
+    if error.get("code") == "context_length_exceeded":
+        return "refused"
+    tokens = (response.get("usage") or {}).get("input_tokens") if isinstance(response.get("usage"), dict) else None
+    if type(tokens) is int and tokens >= CONVERSATION_TOKENS:
+        return "large"
+    return None
+
 
 def bounded_backend(config, engine):
     """Native shell/search/memory survive; nested spawning cannot evade the seat count."""
@@ -103,6 +128,39 @@ class SolveAttempts:
         if attempt["role"] == "supervision":
             return getattr(team, f"supervisor_{suffix}")
         return getattr(team.workers[attempt["worker_id"]], suffix)
+
+    def renew(self, run, role, worker_id=None) -> bool:
+        """Before a call is prepared: start a new hosted conversation if the last one is spent."""
+        team = run.native.solve_team
+        owner, field = (team, "supervisor_response_id") if role == "supervision" else (
+            team.workers[worker_id], "response_id")
+        if not getattr(owner, field):
+            return False
+        last = next((h for h in reversed(run.native.history) if h.get("role") == role
+                     and (role == "supervision" or h.get("worker_id") == worker_id)), None)
+        if last is None or last.get("mode", run.mode) != "chat" or not last.get("events"):
+            return False
+        reason = conversation_end(self.path(run, last["events"]))
+        # After a deadline overrun the prompt asks for the checkpoint from this very conversation.
+        if reason is None or (reason == "large" and last.get("overran_deadline")):
+            return False
+        setattr(owner, field, None)
+        self.store.save(run, "solve_conversation_renewed", role=role, worker_id=worker_id,
+                        reason="the provider refused its length" if reason == "refused"
+                        else f"a reply read at least {CONVERSATION_TOKENS} input tokens",
+                        previous_task_id=last.get("task_id"))
+        return True
+
+    def refused_length(self, run, receipt) -> bool:
+        """A hosted call that continued a conversation the provider found too long."""
+        if receipt.get("mode", run.mode) != "chat":
+            return False
+        directory = self.path(run, receipt["directory"])
+        try:
+            continued = json.loads((directory / "request.json").read_text()).get("previous_response_id")
+        except (OSError, ValueError, AttributeError):
+            return False
+        return bool(continued) and conversation_end(directory / "response.json") == "refused"
 
     def remember(self, run, attempt):
         path = self.path(run, attempt["directory"] + "/session.json")
@@ -217,8 +275,9 @@ class SolveAttempts:
             "team_worker": True,
         }
         # Ended by its own deadline rather than by a stop: the conversation is intact.
+        # A call read back on resume gets a fresh deadline and is treated the same way.
         receipt["overran_deadline"] = bool(
-            attempt["role"] == "supervision" and not recover and timeout != float("inf")
+            attempt["role"] == "supervision" and timeout != float("inf")
             and result.status == BackendStatus.INTERRUPTED
             and time.monotonic() - started >= timeout and not self.cancelled(run))
         if recover and result.runtime.get("creation_status") == "not_submitted":

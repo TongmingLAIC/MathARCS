@@ -16,7 +16,9 @@ from pathlib import Path, PurePosixPath
 from matharcs.config import Config
 from matharcs.models import Run
 from matharcs.providers.codex import provider_error
+from matharcs.providers.response_tools import person_message
 from matharcs.solve import messages
+from matharcs.solve.dispatch import seat_worker
 from matharcs.storage.core import Store, safe_path
 
 SUPERVISOR = "supervisor"
@@ -174,6 +176,22 @@ def read_json(path: Path):
         return None
 
 
+# A response is saved as created (queued, no output yet) and again as polled: keep the fuller copy.
+PROGRESS = {"queued": 0, "in_progress": 1}
+
+
+def fuller(candidate: dict, current: dict | None) -> bool:
+    def rank(value):
+        return PROGRESS.get(value.get("status"), 2), len(value.get("output") or [])
+    return current is None or rank(candidate) >= rank(current)
+
+
+def person_texts(request) -> list[str]:
+    """A person's messages in a saved hosted request (with tool results, or replayed on resume)."""
+    items = request.get("input") if isinstance(request, dict) else None
+    return [item["content"][0]["text"] for item in items if person_message(item)] if isinstance(items, list) else []
+
+
 def response_entries(directory: Path) -> list[dict]:
     """The hosted conversation of one turn, ordered as the provider created it."""
     responses = {}
@@ -181,17 +199,26 @@ def response_entries(directory: Path) -> list[dict]:
              *sorted((directory / "tool-continuations").glob("*/response.json")), directory / "response.json"]
     for path in files:
         data = read_json(path) if path.is_file() else None
-        if isinstance(data, dict) and isinstance(data.get("id"), str):
+        if isinstance(data, dict) and isinstance(data.get("id"), str) and fuller(data, responses.get(data["id"])):
             responses[data["id"]] = data
+    # Each person's message shows before the reply that first read it.
+    told = {}
+    for path in sorted((directory / "tool-continuations").glob("*/request.json")):
+        child = read_json(path.parent / "response.json")
+        if isinstance(child, dict) and isinstance(child.get("id"), str):
+            told[child["id"]] = person_texts(read_json(path))
     outputs = {}
     for path in sorted((directory / "tool-continuations").glob("*/request.json")):
         data = read_json(path)
         for item in (data or {}).get("input") or [] if isinstance(data, dict) else []:
             if isinstance(item, dict) and item.get("type") == "function_call_output":
                 outputs[item.get("call_id")] = item.get("output")
-    entries = []
+    # A resumed turn sends again what went with a cancelled reply.
+    entries = [{"type": "user", "text": text(value), "replayed": True}
+               for value in person_texts(read_json(directory / "request.json"))]
     ordered = sorted(responses.values(), key=lambda value: value.get("created_at") or 0)
     for response in ordered:
+        entries.extend({"type": "user", "text": text(value)} for value in told.get(response["id"], []))
         for item in response.get("output") or []:
             if isinstance(item, dict):
                 entries.extend(response_item(item, outputs))
@@ -309,11 +336,14 @@ class AgentWindows:
                 a.get("role") == "supervision" for a in run.native.solve_team.active_attempts) else "idle"
         else:
             worker = run.native.solve_team.workers.get(seat)
-            if worker is None:
+            planned = {seat_worker(index, slot): slot for index, slot in enumerate(settings.agent_slots)}
+            if worker is None and seat not in planned:
                 raise ValueError("No such seat in this run")
-            slot = slots.get(worker.slot_id)
+            # A seat the supervisor has not used yet is idle; a message waits for its first prompt.
+            slot = slots.get(worker.slot_id) if worker else planned[seat]
             backend = slot.backend if slot else config.backend
-            agent, label, state = (slot.agent if slot else None), (slot.label if slot else None), worker.state
+            agent, label = (slot.agent if slot else None), (slot.label if slot else None)
+            state = worker.state if worker else "idle"
         return {
             "id": seat, "label": label or seat, "agent": agent, "role": "supervision" if seat == SUPERVISOR else "research",
             "kind": "responses" if backend.mode == "chat" else "codex", "model": backend.model,
@@ -344,7 +374,8 @@ class AgentWindows:
 
     def seats(self, run_id: str) -> dict:
         run, config, settings = self._team(run_id)
-        ids = [*run.native.solve_team.workers, SUPERVISOR]
+        planned = [seat_worker(index, slot) for index, slot in enumerate(settings.agent_slots)]
+        ids = [*planned, *(w for w in run.native.solve_team.workers if w not in planned), SUPERVISOR]
         seats = []
         for seat in ids:
             info = self._seat(run, config, settings, seat)
