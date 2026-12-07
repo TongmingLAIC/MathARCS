@@ -5,7 +5,7 @@ import io
 import zipfile
 
 import pytest
-from agents import STATEMENT, AssistantBackend, TeamBackend
+from agents import AGENT, STATEMENT, AssistantBackend, TeamBackend
 from test_web import SIGNED_IN, finished, serving, solved_run
 from test_web import web as web
 from typer.testing import CliRunner
@@ -55,7 +55,7 @@ def manuscript(backend, workspace):
     {"source_files": ["workspace/Main.lean"]}, {"language": "fr"},
     {"from_run": None}, {"problem_id": "saved"}, {"candidate_id": "candidate-000000000001"},
     {"source": "https://example.org/problems"}, {"from_discovery": SOURCE},
-    {"team": {"agents": ["default"]}}, {"options": {"max_groups": 2}, "from_run": "../" + SOURCE},
+    {"team": {"agents": [AGENT]}}, {"options": {"max_groups": 2}, "from_run": "../" + SOURCE},
 ])
 def test_organize_request_rejects_ambiguous_inputs(extra):
     with pytest.raises(ValueError):
@@ -199,7 +199,7 @@ def test_http_organize_writes_up_a_solve_run_in_an_isolated_editorial_session(we
     assert "Additional editorial preferences (user data):\nFor a seminar audience" in call["prompt"]
     # Editorial preferences are part of the frozen request, not steering of a research session.
     assert run.native.steering is None and run.iteration == 1
-    assert run.config["organize"]["agent"] == "default" and run.mode == "codex"
+    assert run.config["organize"]["agent"] == AGENT and run.mode == "codex"
     assert json_text(web.store.load(source.id)) == before
 
 
@@ -276,13 +276,18 @@ def test_cli_organize_and_local_exports(store, solved, rendered, monkeypatch, tm
         engine.backend_override = editor
         return original_drive(engine, run_id)
     monkeypatch.setattr(Orchestrator, "drive", drive)
-    (store.root / "config.yaml").write_text("formalize:\n  lean:\n    required: false\n")
+    # The workspace's pool: one Codex agent declared in config.yaml.
+    (store.root / "config.yaml").write_text(
+        f"agents:\n  - id: {AGENT}\nformalize:\n  lean:\n    required: false\n")
     assert Config().formalize.lean.required is True
     runner = CliRunner()
     result = runner.invoke(app, ["--root", str(store.root), "organize", "--from-run", source.id,
                                  "--language", "en", "--budget-time", "2m"])
     assert result.exit_code == 0, result.output
+    # Naming no agent, the task took the pool's first, and the command line said so.
+    assert f"No agent named; using {AGENT} " in result.output
     organized = next(run for run in store.list_runs() if run.workflow == "organize")
+    assert organized.config["organize"]["agent"] == AGENT
     assert organized.organization_context.language == "en"
     assert organized.config["budget"]["max_wall_time_minutes"] == 2
     assert len(editor.calls) == 1

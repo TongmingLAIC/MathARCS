@@ -3,7 +3,7 @@
 import json
 
 import httpx
-from agents import STATEMENT, AssistantBackend, TeamBackend
+from agents import STATEMENT, AssistantBackend, TeamBackend, pooled
 from test_solve_board_tools import backend_with_tools, response
 from test_web import serving
 
@@ -19,7 +19,7 @@ BOUNDARY, DIRECT = "Check the boundary case n = 0.", "Prefer a direct computatio
 
 
 def test_waiting_messages_reach_their_seats_once_in_their_next_prompts_and_are_disclosed(tmp_path):
-    store, config = Store(tmp_path), load_config(tmp_path)
+    store, config = Store(tmp_path), pooled(load_config(tmp_path))
     backend = TeamBackend()
     team = Orchestrator(store, backend)
     created = team.create(config, Problem(id="identity", title="Identity", statement=STATEMENT), workflow=Workflow.SOLVE)
@@ -50,7 +50,7 @@ def test_waiting_messages_reach_their_seats_once_in_their_next_prompts_and_are_d
 
 
 def test_a_steered_message_is_recorded_once_from_the_turn_that_showed_it(tmp_path):
-    store, config = Store(tmp_path), load_config(tmp_path)
+    store, config = Store(tmp_path), pooled(load_config(tmp_path))
     team = Orchestrator(store, TeamBackend())
     run = team.drive(team.create(config, Problem(id="identity", title="Identity", statement=STATEMENT),
                                  workflow=Workflow.SOLVE).id)
@@ -97,7 +97,7 @@ def test_a_hosted_seat_receives_a_message_with_its_next_tool_results(store, monk
 
 
 def test_messages_are_sent_and_listed_through_the_seat_window(tmp_path):
-    store, config = Store(tmp_path), load_config(tmp_path)
+    store, config = Store(tmp_path), pooled(load_config(tmp_path))
     team = Orchestrator(store, TeamBackend())
     run = team.drive(team.create(config, Problem(id="identity", title="Identity", statement=STATEMENT),
                                  workflow=Workflow.SOLVE).id)

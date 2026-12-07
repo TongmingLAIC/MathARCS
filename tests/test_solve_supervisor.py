@@ -4,6 +4,7 @@ import json
 import threading
 
 import pytest
+from agents import pooled
 from test_solve_campaign import CampaignBackend, theorem
 
 from matharcs.config import BackendConfig, Config
@@ -36,9 +37,9 @@ def dedicated_config():
 
 @pytest.mark.parametrize("timeout", [600, 1800, None])
 def test_supervisor_deadline_is_explicit_and_can_allow_long_reviews(store, timeout):
-    config = Config.model_validate({"solve": {
+    config = pooled(Config.model_validate({"solve": {
         "parallel_agents": 1, "supervisor_timeout_seconds": timeout,
-    }})
+    }}))
     backend = CampaignBackend()
     engine = Orchestrator(store, backend)
     created = engine.create(config, Problem(id="identity", title="Identity", statement=theorem()["statement"]),
@@ -72,8 +73,8 @@ def test_rejected_partial_acceptance_preserves_feedback_for_resume(store):
         }]
         sent_invalid = True
 
-    config = Config.model_validate({"solve": {"parallel_agents": 1},
-                                    "budget": {"max_iterations": 5}})
+    config = pooled(Config.model_validate({"solve": {"parallel_agents": 1},
+                                           "budget": {"max_iterations": 5}}))
     backend = CampaignBackend(complete=False, supervision=supervision)
     engine = Orchestrator(store, backend)
     created = engine.create(config, Problem(id="identity", title="Identity", statement=theorem()["statement"]),
@@ -250,7 +251,7 @@ def test_running_dedicated_supervisor_blocks_only_its_account_changes(store, mon
     monkeypatch.setattr(service.jobs, "running", lambda run_id: run_id == run.id)
     with pytest.raises(BusyError):
         service.ensure_account_change_allowed("supervisor")
-    service.ensure_account_change_allowed()  # The default login is unused.
+    service.ensure_account_change_allowed()  # The workspace's original login is unused.
     service.ensure_account_change_allowed("research-1")  # API routes do not use subscription auth.
 
 
@@ -290,8 +291,14 @@ def test_web_preflight_checks_every_research_seat_and_the_supervisor(store, monk
     assert routes == [*seats, config.solve.supervisor_backend]
 
     signed_in["authenticated"] = False
-    with pytest.raises(ValueError, match="Agent Supervisor: sign in with ChatGPT"):
+    with pytest.raises(ValueError, match="Agent Supervisor: sign in with ChatGPT") as refused:
         connections.ensure_ready(config, "solve")
+    # A route pinned with no login namespace signs in from the workspace's original login.
+    assert ".matharcs/codex-home" in str(refused.value) and "--account default" in str(refused.value)
+    # One an earlier version pinned to the literal `default` signs in from codex-accounts/default.
+    former = config.solve.supervisor_backend.model_copy(update={"codex_identity": "default"})
+    assert ".matharcs/codex-accounts/default" in connections.readiness(former, config)
+    assert logins[-1]["profile"] == "default"
     monkeypatch.setattr(NativeWorkBackend, "check", lambda backend: (_ for _ in ()).throw(ValueError("Missing login")))
     with pytest.raises(ValueError, match="Agent research-1: Missing login"):
         connections.ensure_ready(config, "solve")

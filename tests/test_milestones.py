@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from agents import pooled
 
 from matharcs.config import Config
 from matharcs.models import Phase, Problem, Workflow
@@ -17,7 +18,7 @@ from matharcs.runtime.workspace import NativeWorkspace
 @pytest.fixture
 def prepared(store):
     engine = Orchestrator(store)
-    run = engine.create(Config(), workflow=Workflow.FIND)
+    run = engine.create(pooled(Config()), workflow=Workflow.FIND)
     workspace = NativeWorkspace(store)
     workspace.prepare(run, Config())
     data = {"run_id": run.id, "task_id": run.task_id, "kind": "progress", "summary": "A lemma"}

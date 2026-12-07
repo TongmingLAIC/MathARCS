@@ -9,7 +9,8 @@ import pytest
 
 from matharcs.config import BackendConfig
 from matharcs.providers.codex import NativeWorkBackend
-from matharcs.providers.identity import CodexIdentity
+from matharcs.providers.identity import CatalogIdentity, CodexIdentity
+from matharcs.web.model_directory import codex_models
 
 
 @pytest.fixture
@@ -132,6 +133,69 @@ def test_each_workspace_has_its_own_empty_profile(tmp_path, personal_profile):
     assert second.home != first.home
     assert not (second.home / "auth.json").exists()
     assert first.environment()["CODEX_HOME"] != second.environment()["CODEX_HOME"]
+
+
+def test_the_model_catalog_is_read_in_its_own_home_without_a_login(tmp_path, personal_profile, monkeypatch):
+    workspace = tmp_path / "workspace"
+    catalog = CatalogIdentity(workspace)
+    home = catalog.prepare()
+    assert home == workspace / ".matharcs" / "codex-catalog"
+    assert stat.S_IMODE(home.stat().st_mode) == 0o700 and not list(home.iterdir())
+    # No login namespace, the original one included, reaches it.
+    assert home not in {CodexIdentity(workspace, name, auth=auth).home
+                        for name in (None, "default", "codex-catalog") for auth in ("chatgpt", "api_key")}
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-inherited-value")
+    child = catalog.environment()
+    assert child["CODEX_HOME"] == str(home) and "OPENAI_API_KEY" not in child
+    assert tomllib.loads("\n".join(catalog.overrides()[1::2]))["cli_auth_credentials_store"] == "file"
+    (home / "auth.json").write_text('{"tokens":"synthetic-workspace-login"}\n')
+    with pytest.raises(ValueError, match="must hold no login"):
+        catalog.prepare()
+    (home / "auth.json").unlink()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    with pytest.raises(ValueError, match="overlaps"):
+        catalog.prepare()
+
+
+@pytest.mark.parametrize("link", ["catalog", ".matharcs", "auth-symlink", "auth-hardlink"])
+def test_the_catalog_home_refuses_links_as_every_login_home_does(tmp_path, personal_profile, link):
+    workspace = tmp_path / "workspace"
+    catalog = CatalogIdentity(workspace)
+    if link in {"catalog", ".matharcs"}:
+        linked = workspace / (".matharcs/codex-catalog" if link == "catalog" else ".matharcs")
+        linked.parent.mkdir(parents=True)
+        linked.symlink_to(personal_profile, target_is_directory=True)
+        message = "symbolic links"
+    else:
+        catalog.prepare()
+        linked = catalog.home / "auth.json"
+        if link == "auth-symlink":
+            linked.symlink_to(personal_profile / "auth.json")
+        else:
+            linked.hardlink_to(personal_profile / "auth.json")
+        message = "cannot be linked"
+    with pytest.raises(ValueError, match=message):
+        catalog.environment()
+    assert os.path.lexists(linked) and linked.is_symlink() == (link != "auth-hardlink")
+    assert sorted(path.name for path in personal_profile.iterdir()) == ["auth.json", "config.toml"]
+
+
+def test_model_listing_asks_for_the_catalog_home_never_a_login(tmp_path):
+    connections = []
+
+    class Listing:
+        def __init__(self, command, **options):
+            connections.append(options)
+
+        def call(self, method, params=None, timeout=15):
+            assert method == "model/list"
+            return {"data": [{"model": "listed-model"}], "nextCursor": None}
+
+        def close(self):
+            pass
+
+    assert codex_models("codex", tmp_path, ("TEAM_KEY",), rpc_factory=Listing) == {"data": [{"model": "listed-model"}]}
+    assert connections == [{"root": tmp_path, "catalog": True, "excluded_env": ("TEAM_KEY",)}]
 
 
 # What a repository around (or an author inside) a workspace could slip into an agent's brief.

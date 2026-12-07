@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from agents import pooled
 from test_native import native_config as native_config
 from test_web import serving
 
@@ -24,6 +25,7 @@ def test_completed_search_survives_interruption_resume_database_and_http(
 ):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", behavior)
     native_config.backend.native_turn_timeout_seconds = 1
+    pooled(native_config)  # The pool agent takes the shortened turn limit.
     engine = Orchestrator(store)
     run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == state and not run.shortlist and not run.candidates
@@ -89,7 +91,7 @@ def test_interrupted_observation_metadata_requires_confirmation_and_current_sess
             )
 
     engine = Orchestrator(store, ScriptedBackend())
-    run = engine.drive(engine.create(Config(), workflow=Workflow.FIND).id)
+    run = engine.drive(engine.create(pooled(Config()), workflow=Workflow.FIND).id)
     assert store.load(run.id).observations == []
 
 
@@ -109,7 +111,7 @@ def test_interrupted_search_keeps_original_timestamp_and_cannot_refresh_stale_ev
             )
 
     engine = Orchestrator(store, ScriptedBackend())
-    run = engine.drive(engine.create(Config(), workflow=Workflow.FIND).id)
+    run = engine.drive(engine.create(pooled(Config()), workflow=Workflow.FIND).id)
     observations = store.load(run.id).observations
     assert len(observations) == 1 and observations[0]["result"]["retrieved_at"] == old_time
     assessment = assess_sources([], LiteratureSearch(queries=["old query"], conclusion="A saved search."),

@@ -2,9 +2,11 @@
 # 复制为 config.yaml 使用；所有键均可省略，下面给出的都是默认值。
 
 # ── The agent pool ─────────────────────────────────────────────────────────────
-# `backend` defines the built-in agent `default`. More agents go under `agents`, or are
-# added in the browser (Agent pool) / with `matharcs agents add` into .matharcs/agents.json.
-# 智能体池：backend 定义内置智能体 default；更多智能体写在 agents 下，或在浏览器/命令行添加。
+# The pool is `agents` below, then .matharcs/agents.json (the browser's Agent pool page and
+# `matharcs agents add`). Every agent is a peer; a task that names none uses the first one
+# (Formalize: the first Codex agent). `backend` is not an agent: a new agent starts from it.
+# 智能体池：下面的 agents，再加 .matharcs/agents.json（浏览器或命令行添加）；所有智能体地位相同，
+# 任务未指定时用池中第一个（形式化用第一个 Codex 智能体）。backend 不是智能体，只是新智能体的初始设置。
 backend:
   mode: codex                 # codex: official Codex agent, local workspace + native tools
                               # chat:  OpenAI-compatible Responses API, hosted tools
@@ -16,12 +18,13 @@ backend:
   native_network_access: true
   native_turn_timeout_seconds: null   # null: a turn ends at its own natural milestone
 
-agents: []
+agents: []                    # entries here are explicit: they do not inherit `backend`
 # agents:
-#   - id: codex-b                 # a second ChatGPT account; sign in on the Agent pool page
+#   - id: codex-b                 # a ChatGPT account; sign in on the Agent pool page
 #     label: Codex · account B
 #     backend: {mode: codex}
-#   - id: deep                    # shares a login (`default`: the workspace login), other model
+#   - id: deep                    # shares a login (`default`: the workspace's original login
+#                                 # in .matharcs/codex-home), with another model
 #     backend: {mode: codex, codex_identity: default, model: <model>}
 #   - id: codex-api               # the same Codex agent, billed to an API key
 #     backend: {mode: codex, codex_auth: api_key, codex_api_key_env: OPENAI_API_KEY}
@@ -32,8 +35,8 @@ agents: []
 
 # ── Core workflows: a team each ────────────────────────────────────────────────
 solve:
-  agents: [default]           # seats, in order; repeat an id for parallel sessions of one
-                              # agent, e.g. [default, default, codex-b]
+  agents: null                # seats, in order; repeat an id for parallel sessions of one
+                              # agent, e.g. [codex-b, codex-b, deep]; null: the first pool agent
   supervisor: null            # pool id of a dedicated supervisor; null: seat 1 supervises
                               # in a separate conversation between its own turns
   max_groups: null            # cap on simultaneously active research groups
@@ -42,7 +45,8 @@ solve:
   adaptive_coordination: false  # let the supervisor tune review timing and advice (recorded)
 
 formalize:
-  agents: [default]           # Formalize seats must be Codex agents (they compile Lean locally)
+  agents: null                # Formalize seats must be Codex agents (they compile Lean locally);
+                              # null: the first Codex agent in the pool
   supervisor: null            # may be any pool agent, including a Responses API one
   max_groups: null
   supervisor_timeout_seconds: 600
@@ -62,7 +66,7 @@ formalize:
 
 # ── Assistants: one agent each ─────────────────────────────────────────────────
 find:
-  agent: null                 # null: the default agent
+  agent: null                 # null: the first pool agent
   fetch_sources: true         # independently fetch cited sources and match the excerpts
   max_sources: 12
   source_timeout_seconds: 60
@@ -72,7 +76,7 @@ find:
   chat_context_max_bytes: 256000
 
 organize:
-  agent: null
+  agent: null                 # null: the first pool agent
 
 # ── Limits ─────────────────────────────────────────────────────────────────────
 budget:

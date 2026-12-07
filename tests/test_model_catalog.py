@@ -4,6 +4,8 @@ import json
 
 import httpx
 import pytest
+import yaml
+from agents import AGENT, pooled
 from httpx import Client as HTTPClient
 from pydantic import ValidationError
 from test_chat_api import answer
@@ -31,8 +33,16 @@ def provider_config(**backend):
 
 
 def selected(config, **override):
-    """The pinned configuration of one task whose agent gets a one-run model/effort override."""
+    """The pinned configuration of one task, run by an agent on ``config``'s own route, whose
+    agent gets a one-run model/effort override."""
+    config = pooled(config.model_copy(deep=True))
     return assign(config, "find", AgentPool(config), **override)
+
+
+def route(config):
+    """What a pool agent on ``config``'s own route pins when it is seated."""
+    pool = pooled(config.model_copy(deep=True))
+    return AgentPool(pool).get(AGENT).backend
 
 
 def codex_models():
@@ -53,6 +63,7 @@ def test_provider_config_resolves_explicit_connection_and_roundtrips(tmp_path):
     assert Config.model_validate(config.model_dump()) == config
     (tmp_path / "config.yaml").write_text(json.dumps(config.model_dump()))
     assert load_config(tmp_path) == config
+    pooled(config)
     team = run_settings(assign(config, "solve", AgentPool(config)), "solve")
     assert team["team"]["seats"][0]["provider"] == "research"
     for summary in (team, run_settings(selected(config), "find"), workspace_defaults(config)):
@@ -75,7 +86,7 @@ def test_defaults_cover_researchers_and_supervisor_without_rewriting_saved_route
         "agents": [{"id": "second-login"}, {"id": "hosted", "backend": {"mode": "chat"}}],
     })
     saved = config.model_dump()
-    # The default agent, both pool agents, and each team's supervisor and three seats.
+    # The template for new agents, both pool agents, and each team's supervisor and three seats.
     routes = [saved["backend"], *[agent["backend"] for agent in saved["agents"]]]
     for name in ("solve", "formalize"):
         routes += [saved[name]["supervisor_backend"], *[s["backend"] for s in saved[name]["agent_slots"]]]
@@ -158,8 +169,12 @@ def test_omission_inherits_and_one_run_model_change_resets_effort_and_mode():
     config.backend.model = "original"
     config.backend.reasoning_effort = "high"
     config.backend.chat.reasoning_mode = "pro"
-    assert selected(config).backend == config.backend
-    assert selected(config, model="original").backend == config.backend
+    # A pool agent on this route pins it unchanged, under a login of its own.
+    assert route(config).model_dump(exclude={"codex_identity"}) == config.backend.model_dump(
+        exclude={"codex_identity"})
+    assert route(config).codex_identity == AGENT
+    assert selected(config).backend == route(config)
+    assert selected(config, model="original").backend == route(config)
     changed = selected(config, model="new-model")
     assert changed.backend.model == "new-model"
     assert changed.backend.reasoning_effort is None
@@ -367,6 +382,7 @@ def test_oversize_and_invalid_pagination_are_safe(monkeypatch):
 
 
 def test_model_preflight_rejection_does_not_save_problem_or_launch(tmp_path, monkeypatch):
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(pooled(Config()).model_dump(mode="json")))
     web = WebService(tmp_path)
     monkeypatch.setattr(web.jobs, "launch", lambda *_: pytest.fail("Must not launch"))
     checked = []

@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from agents import pooled
 
 from matharcs.telemetry.activity import (
     ActivityReporter,
@@ -122,14 +123,18 @@ def test_collect_sources_records_controller_completion_without_claiming_source_s
     store = Store(tmp_path)
     config = Config()
     config.backend.native_network_access = False
-    run = Orchestrator(store).create(config, workflow=Workflow.FIND)
+    # The task runs on its pool agent, seated after the edit so it keeps the network off.
+    run = Orchestrator(store).create(pooled(config), workflow=Workflow.FIND)
     collect_sources(store, run, [])
     assert not read_run_activity(store.run_dir(run.id))["available"]
     collect_sources(store, run, [Citation(url="https://example.invalid/paper", role="ORIGINAL_STATEMENT",
                                         locator="Question 1", excerpt="Question 1", explanation="Original question")])
     event = read_run_activity(store.run_dir(run.id))["current"]
     assert event["stage"] == "sources" and event["status"] == "completed"
-    assert run.observations[-1]["result"]["status"] == "UNAVAILABLE"
+    result = run.observations[-1]["result"]
+    # Unavailable because the pinned route has no network, not because a fetch failed.
+    assert result["status"] == "UNAVAILABLE"
+    assert result["reason"] == "Independent source retrieval is disabled by configuration"
 
 
 def test_stale_controller_heartbeat_does_not_claim_live_work_or_add_offline_time(tmp_path):

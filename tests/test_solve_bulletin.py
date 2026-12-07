@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import pytest
+from agents import pooled
 from test_solve_campaign import CampaignBackend, setup, theorem
 from test_web import serving
 
@@ -156,7 +157,7 @@ def test_channels_are_opt_in_durable_and_concurrent(bulletin):
 
 @pytest.mark.parametrize("workflow", [Workflow.SOLVE, Workflow.FORMALIZE])
 def test_registry_marks_old_reports_without_changing_runtime(store, workflow):
-    config = Config()
+    config = pooled(Config())
     config.formalize.lean.required = False  # Only the board registry is exercised here.
     run = Orchestrator(store).create(
         config, Problem(id="identity", title="Identity", statement=theorem()["statement"]), workflow=workflow)

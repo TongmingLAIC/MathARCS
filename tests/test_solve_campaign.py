@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 
 import pytest
+from agents import pooled
 
 from matharcs.config import Config
 from matharcs.models import Level, Problem, State, Workflow
@@ -96,8 +97,10 @@ class CampaignBackend:
 
 def setup(store, backend, *, calls=20, parallel=1, mode="codex"):
     config = Config()
-    # Seats are pinned from this route when the run is created; it cannot be switched later.
     config.backend.mode = mode
+    # Seats are pinned from the pool agent on this route when the run is created; it cannot be
+    # switched later.
+    pooled(config)
     config.solve.parallel_agents = parallel
     config.budget.max_iterations = calls
     config.budget.max_wall_time_minutes = 3
@@ -109,8 +112,8 @@ def setup(store, backend, *, calls=20, parallel=1, mode="codex"):
 def test_complete_requires_supervisor_review_and_stays_a_team_opinion(store):
     backend = CampaignBackend()
     engine, created = setup(store, backend)
-    # One seat of the default agent is still a supervised team.
-    assert [slot["id"] for slot in created.config["solve"]["agent_slots"]] == ["default"]
+    # A task that names no agent takes the pool's first; one seat of it is still a supervised team.
+    assert [slot["id"] for slot in created.config["solve"]["agent_slots"]] == ["agent"]
     run = engine.drive(created.id)
     assert run.state == State.COMPLETED, run.last_error
     campaign = run.native.solve_team.campaign
@@ -173,7 +176,7 @@ def test_acceptance_without_routes_drains_and_reviews_an_active_peer(store):
     assert backend.research_turns == 2 and len(backend.calls) == 5
     assert "Purpose: closing" in backend.calls[-1]["prompt"]
     assert {candidate.level for candidate in run.candidates} == {Level.TEAM_ACCEPTED}
-    assert set(run.native.solve_team.workers) == {"primary", "slot-default-2"}
+    assert set(run.native.solve_team.workers) == {"primary", "slot-agent-2"}
 
 
 @pytest.mark.parametrize(("case", "expected"), [
@@ -271,6 +274,7 @@ def test_worker_turn_limit_is_explicit_and_separate_from_the_supervisor_deadline
     config = Config()
     # Seats are pinned from the agent's settings, including its own per-turn limit.
     config.backend.native_turn_timeout_seconds = 7
+    pooled(config)
     config.solve.supervisor_timeout_seconds = 11
     engine = Orchestrator(store, backend)
     run = engine.drive(engine.create(
@@ -791,7 +795,7 @@ def test_a_paused_team_is_named_after_its_real_cause_not_the_first_peer_to_retur
     run = engine.drive(created.id)
     # The interruption is what stopped the team; the peer that reached its quota only sat out.
     assert (run.state, run.last_error, run.stop_reason) == (
-        State.PAUSED, "Agent default: Scripted turn cut short", "Agent default: Scripted turn cut short")
+        State.PAUSED, "Agent agent: Scripted turn cut short", "Agent agent: Scripted turn cut short")
     assert [entry["status"] for entry in run.native.history] == ["COMPLETED", "INTERRUPTED", "RATE_LIMITED"]
 
 
@@ -813,7 +817,7 @@ class Overrunning(CampaignBackend):
 
 
 def overrun_setup(store, backend):
-    config = Config()
+    config = pooled(Config())
     config.solve.supervisor_timeout_seconds = 0.05
     config.budget.max_iterations, config.budget.max_wall_time_minutes = 20, 3
     engine = Orchestrator(store, backend)
@@ -843,7 +847,7 @@ def test_a_second_missed_deadline_in_a_row_pauses_the_run_until_the_user_resumes
     backend.overruns = 2
     engine, created = overrun_setup(store, backend)
     run = engine.drive(created.id)
-    reason = "Agent default: Native turn time budget reached; resume the same session"
+    reason = "Agent agent: Native turn time budget reached; resume the same session"
     assert (run.state, run.stop_reason, run.last_error) == (State.PAUSED, reason, reason)
     assert [call["author"] for call in backend.calls] == ["supervisor", "supervisor"]
     assert run.native.solve_team.campaign.supervision_overruns == 2
@@ -885,7 +889,7 @@ def test_a_refusal_names_every_agent_that_reported_it_in_one_sentence(store):
 
     engine, created = setup(store, Refused(agents=2), parallel=2)
     run = engine.drive(created.id)
-    reason = "Agents default, default (seat default-2): This account cannot be used here. (restricted, HTTP 400)"
+    reason = "Agents agent, agent (seat agent-2): This account cannot be used here. (restricted, HTTP 400)"
     assert (run.state, run.stop_reason, run.last_error) == (State.PAUSED, reason, reason)
     # Said once in the record, under the heading for a stop rather than as an outcome.
     record = (store.run_dir(run.id) / "report.md").read_text()
@@ -918,7 +922,7 @@ def test_a_stop_is_not_an_error_but_a_provider_failure_beside_it_stays_visible(s
     engine, created = setup(store, backend, parallel=2)
     run = engine.drive(created.id)
     assert (run.state, run.stop_reason) == (State.CANCELLED, "Stopped by user")
-    assert run.last_error == "Agent default: Scripted authentication failure"
+    assert run.last_error == "Agent agent: Scripted authentication failure"
     # Without a provider failure, turns cut short by the stop itself leave no error behind.
     barrier, backend = threading.Barrier(2), Failing(agents=2)
     backend.fail = False

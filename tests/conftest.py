@@ -2,6 +2,7 @@ import os
 import shutil
 
 import pytest
+from agents import pooled
 
 from matharcs.config import Config
 from matharcs.providers.credentials import AUTH_ENV_NAMES
@@ -10,7 +11,10 @@ from matharcs.storage.core import Store
 # Scripted Codex stand-ins import the app-server bridge (fake_app_server.py) from here.
 os.environ["MATHARCS_TESTS_DIR"] = os.path.dirname(os.path.abspath(__file__))
 
+# It answers the version check: the lookup skips a broken `codex` on PATH and would go on to
+# an installed one further along, so the guard must look working and fail every real use.
 GUARD = """#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0 (MathARCS test guard)"; exit 0; fi
 echo "A test tried to start the real Codex CLI. Script the agent instead (tests/agents.py)." >&2
 exit 97
 """
@@ -62,4 +66,5 @@ def config():
     value.budget.max_iterations = 10
     # Unit tests script the agents and the Lean check; no machine has to provide Lean.
     value.formalize.lean.required = False
-    return value
+    # A workspace's tasks draw from its pool: here one agent, `agent`, on this route.
+    return pooled(value)

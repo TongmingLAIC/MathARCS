@@ -2,6 +2,7 @@ import socket
 
 import httpx
 import pytest
+from agents import pooled
 
 from matharcs.config import Config, ToolConfig
 from matharcs.find.literature import collect_sources
@@ -223,7 +224,7 @@ def test_a_proxy_never_excuses_a_private_answer_or_a_literal_address(monkeypatch
                            response=httpx.Response(503)), "Source returned HTTP 503"),
 ])
 def test_network_failure_is_a_recorded_source_gap(store, monkeypatch, failure, reason):
-    run = Orchestrator(store).create(Config(), workflow=Workflow.FIND)
+    run = Orchestrator(store).create(pooled(Config()), workflow=Workflow.FIND)
 
     def unavailable(*args, **kwargs):
         raise failure

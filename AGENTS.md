@@ -11,8 +11,11 @@ the results in Lean. Read `docs/architecture.md` and `docs/workflows.md` before 
   milestone kind and acceptance gate. Two single-agent assistants, **Find** and **Organize**,
   use the thin loop in `runtime/native.py`. There is no separate verifier workflow; do not
   reintroduce an LLM stage whose approval upgrades a result.
-- One **agent pool**: `backend` is the built-in `default` agent, `agents:` and
-  `.matharcs/agents.json` add more. Workflows select from it; nothing else defines an agent.
+- One **agent pool** of peers: `agents:` in `config.yaml`, then `.matharcs/agents.json`.
+  Workflows select from it; a task that names no agent takes the first (Formalize: the first
+  Codex agent). Nothing else defines an agent: `backend` is the template new agents start from
+  (in a saved run's config, the pinned route), and the reserved id `default` names a login, not
+  an agent. Do not reintroduce a built-in agent.
 - Place code in its owning package: workflow-specific code in `find/ solve/ formalize/
   organize/`, lifecycle in `runtime/`, transports and the pool in `providers/`, persistence in
   `storage/`, projections in `telemetry/`. `domain/` stays independent of execution and UI.
@@ -42,8 +45,9 @@ the results in Lean. Read `docs/architecture.md` and `docs/workflows.md` before 
 - A stage starts from a frozen, hashed copy of its input (Find dossier, source proof,
   organize dossier). Never share a mutable session or workspace across runs.
 - Local readiness (a login exists, a key variable is set) never shows that a provider will
-  serve an account. The only live check is the explicit `agents test` / *Test connection*;
-  nothing else sends a request on its own.
+  serve an account. The only live check is the explicit `agents test` / *Test connection*.
+  `agents usage` / *Check usage* reads OpenAI's usage record of a ChatGPT login, also only when
+  asked; nothing else sends a request on its own.
 - Pin every agent route when a run is created. Resume may change budgets and direction, never
   seats, accounts, models or the supervisor route. A research seat whose account reaches its
   usage limit sits out (its signal says so) while the others go on; the supervisor's limit,
@@ -58,9 +62,12 @@ the results in Lean. Read `docs/architecture.md` and `docs/workflows.md` before 
 
 ## Credentials and isolation
 
-- Each Codex login lives in the workspace: `.matharcs/codex-home` (default) or
-  `.matharcs/codex-accounts/<namespace>`; API-key Codex sessions use the separate
-  `codex-api-*` directories. Never read, copy or modify the user's normal Codex home.
+- Each Codex login lives in the workspace: `.matharcs/codex-accounts/<namespace>`, or
+  `.matharcs/codex-home` for the workspace's original login (namespace `default`, pinned as no
+  namespace). API-key Codex sessions use the matching `codex-api-*` directories; the model
+  catalog is read in the login-free `.matharcs/codex-catalog`. A login is adopted by its
+  namespace; its directory is never moved or copied. Never read, copy or modify the user's
+  normal Codex home.
 - API keys come from environment variables. Store names, never values; never pass a key on a
   command line; blank every known credential variable in agent-launched shells.
 - An agent's brief is MathARCS's prompt: every Codex session turns off the discovery of

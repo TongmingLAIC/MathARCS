@@ -1,6 +1,7 @@
 """What each agent is told: the task, its one milestone outcome and the evidence limits."""
 
 import pytest
+from agents import pooled
 
 from matharcs.config import Config
 from matharcs.models import CandidateInput, NativeCheckpoint, Phase, Problem, Workflow, digest
@@ -25,7 +26,7 @@ def turn(store, workflow, mode="codex", **options):
     config = Config()
     config.formalize.lean.required = False  # Prompts are built here; nothing is checked.
     run = Orchestrator(store).create(
-        config, None if workflow == Workflow.FIND else options.pop("problem", problem()),
+        pooled(config), None if workflow == Workflow.FIND else options.pop("problem", problem()),
         workflow=workflow, **options)
     return run.model_copy(update={"task_id": TASK, "mode": mode})
 
@@ -33,7 +34,7 @@ def turn(store, workflow, mode="codex", **options):
 def saved_result(store):
     """A Solve task with one submitted result, ready to be written up."""
     engine = Orchestrator(store)
-    source = engine.create(Config(), problem(), workflow=Workflow.SOLVE)
+    source = engine.create(pooled(Config()), problem(), workflow=Workflow.SOLVE)
     engine._candidate(source, CandidateInput(claim=source.problem.statement, proof="By induction on n."))
     store.save(source, "fixture_result")
     return engine, source
@@ -109,7 +110,7 @@ def test_formalize_prompt_pins_a_user_supplied_lean_target(store):
 
 def test_organize_requires_two_complete_manuscripts_with_identical_evidence_limits(store):
     engine, source = saved_result(store)
-    run = engine.organize(Config(), source.id, language="en", instructions="Emphasize the boundary case.")
+    run = engine.organize(pooled(Config()), source.id, language="en", instructions="Emphasize the boundary case.")
     prompt = build_native_prompt(run.model_copy(update={"task_id": TASK}), 120)
     assert "Task: ORGANIZE the saved research into a paper-style manuscript, in Chinese and in English" in prompt
     assert "Both are complete and equivalent in theorem numbering, formulas, assumptions, citations and limitations" in prompt
@@ -133,7 +134,7 @@ def test_organize_requires_two_complete_manuscripts_with_identical_evidence_limi
 @pytest.mark.parametrize("mode", ["codex", "chat"])
 def test_organize_distinguishes_statement_receipt_hash_from_full_problem_fingerprint(store, mode):
     engine, source = saved_result(store)
-    run = engine.organize(Config(), source.id)
+    run = engine.organize(pooled(Config()), source.id)
     run.mode = mode
     statement_hash = digest(run.problem.statement)
     record_hash = run.organization_context.problem_sha256

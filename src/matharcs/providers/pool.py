@@ -3,35 +3,50 @@
 Pool entries hold connection settings and environment-variable *names* only. Codex owns
 its subscription credentials; every API key stays in the launching environment.
 
-Three sources form the pool, in this order: the built-in ``default`` agent (the
-``backend`` section), ``agents`` in config.yaml, and ``.matharcs/agents.json`` written by
-the browser's Agent pool page or ``matharcs agents``. That file may also hold the browser's
-edits to ``default``, which replace the few route settings the page can change.
+The pool is ``agents`` in config.yaml followed by ``.matharcs/agents.json`` (written by the
+browser's Agent pool page and ``matharcs agents``), in that order. Every agent is a peer; only
+config.yaml entries are read-only in the browser. config.yaml's ``backend`` is not an agent: a
+new agent starts from its settings. A task that names no agent takes the first one.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
+from collections.abc import Iterable
+from contextlib import contextmanager
 from pathlib import Path
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationError, model_validator
 
 from matharcs.config import (
-    DEFAULT_AGENT,
+    ORIGINAL_LOGIN,
+    ORIGINAL_LOGIN_RESERVED,
     Agent,
     AgentSlot,
     BackendConfig,
+    ChatConfig,
     Config,
-    load_config,
     migrate_backend,
 )
 from matharcs.models import Model, Workflow
 from matharcs.providers.catalog import validate_configured_selection
+from matharcs.providers.identity import CodexIdentity
 
 MAX_ROSTER_BYTES = 200_000
 SECRET_KEY = re.compile(r"api.?key|authorization|password|secret|access.?token|refresh.?token", re.I)
+# What the Agent pool page shows of an agent or of the template, and may set. Connection
+# details (command, native_* settings, hosted tools) never leave the server.
+FORM_FIELDS = ("mode", "provider", "model", "reasoning_effort", "codex_auth", "codex_api_key_env")
+FORM_CHAT_FIELDS = ("api_key_env", "base_url")
+# Runs pinned before seats recorded their pool agent ran on the former built-in agent.
+FORMER_BUILTIN = "default"
+NO_BUILTIN_AGENT = (
+    "MathARCS no longer has a built-in `default` agent. Name a pool agent (`matharcs agents` "
+    "lists them); to keep the login it used, add one with `--account default`."
+)
 
 
 def _no_embedded_secrets(value):
@@ -45,36 +60,25 @@ def _no_embedded_secrets(value):
             _no_embedded_secrets(item)
 
 
-# What the browser may change about the default agent; config.yaml keeps everything else.
-DEFAULT_FIELDS = ("mode", "provider", "model", "reasoning_effort", "codex_auth", "codex_api_key_env")
-DEFAULT_CHAT_FIELDS = ("api_key_env", "base_url")
+def original_login(root) -> bool:
+    """Whether the workspace's original Codex login holds a credential (checked, never read).
+    Earlier versions also created .matharcs/codex-home to list models, with no login in it."""
+    return os.path.lexists(Path(root) / ".matharcs" / "codex-home" / "auth.json")
 
 
-class DefaultAgent(Model):
-    """The browser's edits to the agent that config.yaml's ``backend`` section defines (id
-    ``default``), or its removal from the pool. It is a peer of every other agent; only where
-    its settings start from differs."""
-
-    label: str | None = Field(default=None, min_length=1, max_length=100)
-    backend: dict = Field(default_factory=dict)
-    removed: bool = False
-
-    @field_validator("backend")
-    @classmethod
-    def editable_settings(cls, value):
-        chat = value.get("chat", {})
-        if (set(value) - {*DEFAULT_FIELDS, "chat"} or not isinstance(chat, dict)
-                or set(chat) - set(DEFAULT_CHAT_FIELDS)):
-            raise ValueError("Only the default agent's type, model, reasoning effort and key "
-                             "settings can be changed here; edit the rest in config.yaml")
-        return value
+def empty_pool_message(root=None) -> str:
+    message = ("The agent pool is empty: add an agent (`matharcs agents add <id>` or the Agent pool "
+               "page), then sign it in (`matharcs agents login <id>` or its card).")
+    if root is not None and original_login(root):
+        message += (" To keep using the workspace's original login (.matharcs/codex-home), "
+                    "add the agent with --account default.")
+    return message
 
 
 class AgentRoster(Model):
     """Workspace-local pool entries, editable from the browser and the CLI."""
 
     agents: list[Agent] = Field(default_factory=list, max_length=64)
-    default: DefaultAgent | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -97,8 +101,8 @@ class AgentRoster(Model):
         ids = [agent.id for agent in self.agents]
         if len(set(ids)) != len(ids):
             raise ValueError("Agent IDs must be unique")
-        if DEFAULT_AGENT in ids:
-            raise ValueError("The default agent is configured in config.yaml, not in the pool file")
+        if ORIGINAL_LOGIN in ids:
+            raise ValueError(ORIGINAL_LOGIN_RESERVED)
         for agent in self.agents:
             _no_embedded_secrets(agent.backend.chat.tools)
         return self
@@ -115,17 +119,39 @@ class AgentRosterStore:
         if self.path.exists() and (not self.path.is_file() or self.path.stat().st_nlink != 1):
             raise ValueError("Agent settings must be an unlinked regular file")
 
-    def load(self) -> AgentRoster:
+    def _read(self) -> dict:
         self._check_path()
         if not self.path.exists():
-            return AgentRoster()
+            return {}
         if self.path.stat().st_size > MAX_ROSTER_BYTES:
             raise ValueError("Agent settings exceed the local size limit")
-        return AgentRoster.model_validate_json(self.path.read_text())
+        try:
+            document = json.loads(self.path.read_text())
+        except ValueError:
+            raise ValueError("Agent settings (.matharcs/agents.json) are not valid JSON") from None
+        if not isinstance(document, dict):
+            raise ValueError("Agent settings (.matharcs/agents.json) must be a JSON object")
+        return document
+
+    def load(self) -> AgentRoster:
+        document = self._read()
+        # Earlier versions kept their built-in agent's settings under this key (null when
+        # unedited). It defines no agent; see legacy_default.
+        document.pop(ORIGINAL_LOGIN, None)
+        return AgentRoster.model_validate(document)
+
+    def legacy_default(self):
+        """The former built-in agent's settings an earlier version kept here, raw and unread;
+        None when there are none."""
+        return self._read().get(ORIGINAL_LOGIN)
 
     def save(self, roster: AgentRoster):
-        self._check_path()
-        content = roster.model_dump_json(indent=2).encode()
+        document = roster.model_dump(mode="json")
+        # Carried forward unchanged: they are the only record of those edits.
+        legacy = self.legacy_default()
+        if legacy is not None:
+            document[ORIGINAL_LOGIN] = legacy
+        content = json.dumps(document, indent=2, ensure_ascii=False).encode()
         if len(content) > MAX_ROSTER_BYTES:
             raise ValueError("Agent settings exceed the local size limit")
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -141,22 +167,46 @@ class AgentRosterStore:
             Path(temporary).unlink(missing_ok=True)
 
 
-def apply_default(config: Config, edits: DefaultAgent | None) -> Config:
-    """config.yaml with the default agent's route as edited in the browser."""
-    if edits is None or edits.removed or not edits.backend:
-        return config
-    data = config.backend.model_dump(mode="json")
-    data.update({key: edits.backend[key] for key in DEFAULT_FIELDS if key in edits.backend})
-    if edits.backend.get("provider") and "mode" not in edits.backend:
-        data["mode"] = "codex" if edits.backend["provider"] == "codex" else "chat"
-    data["chat"] = {**data["chat"], **edits.backend.get("chat", {})}
-    return config.model_copy(update={"backend": resolve_backend(config, BackendConfig.model_validate(data))})
+def _shown(value, limit=100):
+    return value if isinstance(value, str) and len(value) <= limit and value.isprintable() else None
 
 
-def workspace_config(root, path=None) -> Config:
-    """The configuration a new task starts from: config.yaml, with the browser's edits to
-    the default agent. Saved runs keep the configuration they were created with."""
-    return apply_default(load_config(root, path), AgentRosterStore(root).load().default)
+def legacy_default_view(value) -> dict | None:
+    """What agents.json still keeps for the former built-in agent, for one notice."""
+    if value is None:
+        return None
+    value = value if isinstance(value, dict) else {}
+    backend = value.get("backend") if isinstance(value.get("backend"), dict) else {}
+    view = {"label": _shown(value.get("label")), "model": _shown(backend.get("model")),
+            "reasoning_effort": _shown(backend.get("reasoning_effort"), 50),
+            "removed": value.get("removed") is True}
+    details = [f"{name} {view[key]}" for key, name in (
+        ("label", "label"), ("model", "model"), ("reasoning_effort", "reasoning effort")) if view[key]]
+    if view["removed"]:
+        details.append("removed from the pool")
+    view["message"] = (
+        "agents.json keeps settings of the former built-in agent"
+        + (f" ({', '.join(details)})" if details else "")
+        + "; add an agent with --account default to keep using that login."
+    )
+    return view
+
+
+def kind_of(backend: BackendConfig) -> str:
+    if backend.mode == "chat":
+        return "responses"
+    return "codex-api" if backend.codex_auth == "api_key" else "codex"
+
+
+def form_settings(backend: BackendConfig) -> dict:
+    """The settings the Agent pool page shows and may set; never connection details."""
+    return {**{key: getattr(backend, key) for key in FORM_FIELDS},
+            "chat": {key: getattr(backend.chat, key) for key in FORM_CHAT_FIELDS}}
+
+
+def template_settings(config: Config) -> dict:
+    """What a new agent starts from, as the Agent pool page may show it."""
+    return {"kind": kind_of(config.backend), **form_settings(config.backend)}
 
 
 def resolve_backend(config: Config, backend: BackendConfig) -> BackendConfig:
@@ -172,17 +222,116 @@ def resolve_backend(config: Config, backend: BackendConfig) -> BackendConfig:
     return selection.backend.model_copy(deep=True)
 
 
+def _given(raw) -> dict:
+    raw = {} if raw is None else raw
+    if not isinstance(raw, dict) or not isinstance(raw.get("chat", {}), (dict, type(None))):
+        raise ValueError("An agent's backend must be a mapping of settings")
+    given = migrate_backend(raw)
+    given["chat"] = dict(given.get("chat") or {})
+    if "mode" not in given and given.get("provider") is not None:
+        given["mode"] = "codex" if given["provider"] == "codex" else "chat"
+    return given
+
+
+def _kind(data: dict) -> str:
+    if data["mode"] == "chat":
+        return "responses"
+    return "codex-api" if data["codex_auth"] == "api_key" else "codex"
+
+
+def _endpoint(data: dict):
+    """Where a model id is looked up: Codex, or one Responses provider and endpoint."""
+    if data["mode"] != "chat":
+        return ("codex",)
+    return ("chat", data.get("provider"), str(data["chat"].get("base_url", "")).rstrip("/"))
+
+
+def _merged(base: dict, given: dict) -> dict:
+    data = {**base, **{key: value for key, value in given.items() if key != "chat"}}
+    if "provider" not in given and given["chat"].keys() & {"base_url", "api_key_env"}:
+        data["provider"] = None  # A provider fixes its own endpoint and key.
+    chat = base["chat"]
+    if base.get("provider") not in {None, "codex", "chat"} and data.get("provider") != base["provider"]:
+        # Every chat setting came from the provider left behind; none follows the agent to another
+        # endpoint, its key variable least of all.
+        chat = ChatConfig().model_dump(mode="json")
+    data["chat"] = {**chat, **given["chat"]}
+    return data
+
+
+def _settle(config: Config, base: dict, given: dict) -> BackendConfig:
+    data = _merged(base, given)
+    if ("model" in base and "model" in given and given["model"] != base["model"]
+            and "reasoning_effort" not in given):
+        # As a one-run override does: another model may not support the previous effort.
+        data["reasoning_effort"] = None
+        if "reasoning_mode" not in given["chat"]:
+            data["chat"]["reasoning_mode"] = None
+    return resolve_backend(config, BackendConfig.model_validate(data))
+
+
+def agent_backend(config: Config, given: dict | None, stored: BackendConfig | None = None) -> BackendConfig:
+    """A pool agent's route from the settings a person gave (`matharcs agents add`, the page).
+
+    An edit that keeps the agent's kind starts from its stored route. A new agent, or one whose
+    kind changes, starts from config.yaml's ``backend`` without its login: the kind is the one
+    given (else Codex with a ChatGPT login), provider and key settings come from the template only
+    for the template's own kind, and its model only for the template's own provider. A changed
+    model drops the reasoning effort unless one is given; the login is the agent's own unless
+    given (the Agent validator).
+    """
+    given = _given(given)
+    if stored is not None:
+        base = stored.model_dump(mode="json")
+        if _kind(_merged(base, given)) == _kind(base):
+            return _settle(config, base, given)
+    base = config.backend.model_dump(mode="json", exclude={"codex_identity", "codex_profile"})
+    if given.get("codex_identity") == ORIGINAL_LOGIN:
+        # A Codex profile lives in its login's home: the agent adopting that login keeps the one
+        # the former built-in agent's routes used.
+        base["codex_profile"] = config.backend.codex_profile
+    template = dict(base)
+    base.update(mode="codex", codex_auth="chatgpt")
+    if _kind(_merged(base, given)) != _kind(template):
+        defaults = BackendConfig().model_dump(mode="json")
+        base.update({key: defaults[key] for key in ("provider", "chat", "codex_api_key_env")})
+    if _endpoint(_merged(base, given)) != _endpoint(template):
+        # A model belongs to its provider; another provider takes BackendConfig's own default.
+        del base["model"], base["reasoning_effort"]
+        base["chat"] = {**base["chat"], "reasoning_mode": None}
+    return _settle(config, base, given)
+
+
+def edit_roster(config: Config, stored: AgentRoster, document) -> AgentRoster:
+    """agents.json after the Agent pool page posts its complete list of workspace agents.
+
+    Each posted backend holds only the settings it sets (see agent_backend); a missing label
+    keeps the stored one. Stored agents keep their places, new ones follow in the order posted,
+    and an agent left out is removed.
+    """
+    AgentRoster.model_validate(document)  # The posted list itself, strictly.
+    items = document["agents"] if "agents" in document else document.get("slots") or []
+    previous = {agent.id: agent for agent in stored.agents}
+    edited = {}
+    for item in items:
+        old = previous.get(item["id"])
+        edited[item["id"]] = Agent(
+            id=item["id"], label=item["label"] if "label" in item else old.label if old else None,
+            backend=agent_backend(config, item.get("backend"), old.backend if old else None),
+        )
+    order = [identifier for identifier in previous if identifier in edited]
+    order += [identifier for identifier in edited if identifier not in previous]
+    return AgentRoster(agents=[edited[identifier] for identifier in order])
+
+
 class AgentPool:
     """Read-only view of every agent this workspace can seat."""
 
-    def __init__(self, config: Config, roster: AgentRoster | None = None):
+    def __init__(self, config: Config, roster: AgentRoster | None = None, root=None):
         self.config = config
-        self.default_edits = roster.default if roster else None
-        label = self.default_edits.label if self.default_edits else None
+        # The workspace, for the checks of its login directories (stat only, never read).
+        self.root = Path(root).resolve() if root is not None else None
         self.entries: dict[str, tuple[Agent, str]] = {}
-        if not self.removed_default:
-            self.entries[DEFAULT_AGENT] = (
-                Agent(id=DEFAULT_AGENT, label=label, backend=config.backend.model_copy(deep=True)), "builtin")
         for agent in config.agents:
             self.entries[agent.id] = (agent, "config")
         for agent in (roster.agents if roster else []):
@@ -191,17 +340,21 @@ class AgentPool:
 
     @classmethod
     def load(cls, root, config: Config) -> AgentPool:
-        return cls(config, AgentRosterStore(root).load())
+        return cls(config, AgentRosterStore(root).load(), root)
 
-    @property
-    def removed_default(self) -> bool:
-        return bool(self.default_edits and self.default_edits.removed)
+    def empty_message(self) -> str:
+        return empty_pool_message(self.root)
 
-    def first(self) -> str:
-        """The agent a task uses when it names none: the first in the pool, whichever it is."""
+    def first(self, *, codex: bool = False) -> str:
+        """The agent a task takes when it names none: the first in the pool, or the first
+        Codex agent where a seat must be one (Formalize)."""
         if not self.entries:
-            raise ValueError("The agent pool is empty: add an agent on the Agent pool page or with matharcs agents add")
-        return next(iter(self.entries))
+            raise ValueError(self.empty_message())
+        for identifier, (agent, _) in self.entries.items():
+            if not codex or agent.backend.mode == "codex":
+                return identifier
+        raise ValueError("No agent was named and the pool has no Codex agent, which every Formalize "
+                         "seat must be: add one with `matharcs agents add <id>`, or name the seats.")
 
     def __contains__(self, identifier) -> bool:
         return identifier in self.entries
@@ -214,20 +367,49 @@ class AgentPool:
 
     def get(self, identifier: str) -> Agent:
         if identifier not in self.entries:
+            if identifier == ORIGINAL_LOGIN:
+                raise ValueError(NO_BUILTIN_AGENT)
+            if not self.entries:
+                raise ValueError(self.empty_message())
             known = ", ".join(self.entries)
             raise ValueError(f"Unknown agent {identifier!r}; the pool contains: {known}")
         agent = self.entries[identifier][0]
         backend = resolve_backend(self.config, agent.backend)
-        backend.codex_identity = self.namespace(identifier, backend)
-        # Built without validation: the namespace is resolved, and an agent's own default
-        # (its id) must not be applied to one that shares the workspace login.
+        if backend.mode == "codex" and backend.codex_identity == ORIGINAL_LOGIN:
+            self._adopt_original_login(identifier, backend)
+            # Pinned exactly as the former built-in agent's routes were: with no namespace.
+            backend.codex_identity = None
+        # Built without validation, so an agent's own default (its id) is not applied again.
         return Agent.model_construct(id=agent.id, label=agent.label, backend=backend)
 
-    def namespace(self, identifier: str, backend: BackendConfig) -> str | None:
-        """The Codex login this agent uses. ``default`` names the built-in agent's login."""
-        if identifier != DEFAULT_AGENT and backend.codex_identity == DEFAULT_AGENT:
-            return self.config.backend.codex_identity
-        return backend.codex_identity
+    def _adopt_original_login(self, identifier: str, backend: BackendConfig):
+        """Refuse whenever `default` could name two logins; never pick one."""
+        prefix = "codex-api" if backend.codex_auth == "api_key" else "codex"
+        named = self.config.backend.codex_identity
+        if named == ORIGINAL_LOGIN:
+            raise ValueError(
+                f"Agent {identifier}: codex_identity: default used to follow backend.codex_identity "
+                f"(default) to the login in .matharcs/{prefix}-accounts/default, which no pool agent "
+                "can adopt (the runs pinned to it keep it). Remove backend.codex_identity from "
+                "config.yaml (it no longer selects any login) and give this agent a login of its own."
+            )
+        if named is not None:
+            raise ValueError(
+                f"Agent {identifier}: codex_identity: default used to follow backend.codex_identity "
+                f"({named}); set this agent's codex_identity to {named} to keep that login, or remove "
+                "backend.codex_identity from config.yaml (it no longer selects any login) to use the "
+                f"workspace's original login (.matharcs/{prefix}-home)."
+            )
+        if self.root is None:
+            # Only the workspace's directories can show that `default` names one login.
+            raise ValueError(f"Agent {identifier}: codex_identity: default is resolved only within a workspace")
+        other = self.root / ".matharcs" / f"{prefix}-accounts" / ORIGINAL_LOGIN
+        if os.path.lexists(other):
+            raise ValueError(
+                f"Agent {identifier}: codex_identity: default names the workspace's original login "
+                f"(.matharcs/{prefix}-home), but .matharcs/{prefix}-accounts/default also exists. "
+                "MathARCS does not choose between them; give this agent another codex_identity."
+            )
 
     def seats(self, selection: list[str]) -> list[AgentSlot]:
         """One seat per selected id. A repeated id opens another session of that agent."""
@@ -250,12 +432,11 @@ class AgentPool:
         return seats
 
     def public(self) -> list[dict]:
-        """Display fields only: no endpoints beyond the host, never a key value."""
+        """Display fields only: no connection details beyond the host, never a key value."""
         result = []
         for identifier, (agent, source) in self.entries.items():
             backend = agent.backend
-            kind = "responses" if backend.mode == "chat" else (
-                "codex-api" if backend.codex_auth == "api_key" else "codex")
+            kind = kind_of(backend)
             env = backend.api_key_env_name
             result.append({
                 "id": identifier, "label": agent.label, "source": source, "kind": kind,
@@ -263,18 +444,14 @@ class AgentPool:
                 "model": backend.model, "reasoning_effort": backend.reasoning_effort,
                 "reasoning_mode": backend.chat.reasoning_mode if backend.mode == "chat" else None,
                 "codex_auth": backend.codex_auth if backend.mode == "codex" else None,
-                "account": (self.namespace(identifier, backend) or DEFAULT_AGENT) if kind == "codex" else None,
+                # The login namespace as stored; `default` is the workspace's original login.
+                "account": backend.codex_identity if kind == "codex" else None,
                 "api_key_env": env, "api_key_configured": bool(os.environ.get(env)) if env else None,
                 "base_url": backend.chat.base_url if backend.mode == "chat" else None,
                 "web_search": backend.native_web_search if backend.mode == "codex" else None,
                 "editable": source == "workspace",
-                "backend": backend.model_dump(mode="json") if source == "workspace" else None,
-                # The default agent is edited in place, over config.yaml: only the settings the
-                # page may change are shown, never its command or other connection details.
-                "customized": source == "builtin" and self.default_edits is not None,
-                "settings": {**{key: getattr(backend, key) for key in DEFAULT_FIELDS},
-                             "chat": {key: getattr(backend.chat, key) for key in DEFAULT_CHAT_FIELDS}}
-                if source == "builtin" else None,
+                "backend": {**form_settings(backend), "codex_identity": backend.codex_identity}
+                if source == "workspace" else None,
             })
         return result
 
@@ -292,6 +469,43 @@ def _override(config: Config, backend: BackendConfig, model, reasoning_effort) -
     return resolve_backend(config, BackendConfig.model_validate(data))
 
 
+def implicit_agent(config: Config, workflow, pool: AgentPool, *, agents: list[str] | None = None,
+                   agent: str | None = None) -> str | None:
+    """The agent a task takes because it names none (None when it names its agents): the first
+    in the pool, or for Formalize, whose seats must be Codex agents, the first Codex agent."""
+    workflow = Workflow(workflow)
+    if workflow.team:
+        team = config.team(workflow)
+        if agents is not None or team.agents is not None or team.agent_slots:
+            return None
+        return pool.first(codex=workflow == Workflow.FORMALIZE)
+    if agent or getattr(config, workflow.value).agent:
+        return None
+    return pool.first()
+
+
+def implicit_note(identifier: str, workflow) -> str:
+    codex = Workflow(workflow) == Workflow.FORMALIZE
+    return (f"No agent was named, so this task took {identifier}, "
+            f"the first {'Codex agent' if codex else 'agent'} in the pool.")
+
+
+@contextmanager
+def implicit_errors(identifier: str | None, workflow):
+    """Errors about an agent a task took because it named none (``identifier``) say so."""
+    try:
+        yield
+    except ValidationError:
+        raise
+    except ValueError as error:
+        if identifier is None:
+            raise
+        text = str(error).rstrip()
+        # Readiness reasons are clauses without a final stop.
+        text += " " if text.endswith((".", "!", "?")) else ". "
+        raise ValueError(text + implicit_note(identifier, workflow)) from error
+
+
 def assign(config: Config, workflow, pool: AgentPool, *, agents: list[str] | None = None,
            supervisor: str | None = None, agent: str | None = None, model: str | None = None,
            reasoning_effort: str | None = None) -> Config:
@@ -301,10 +515,13 @@ def assign(config: Config, workflow, pool: AgentPool, *, agents: list[str] | Non
     which keeps single-variable comparisons between runs easy to set up.
     """
     workflow = Workflow(workflow)
+    if workflow.team and agent is not None:
+        raise ValueError(f"{workflow.value} takes a team (agents), not a single assistant")
+    if not workflow.team and (agents is not None or supervisor is not None):
+        raise ValueError(f"{workflow.value} uses one assistant; choose it with agent")
+    implicit = implicit_agent(config, workflow, pool, agents=agents, agent=agent)
     data = config.model_dump()
     if workflow.team:
-        if agent is not None:
-            raise ValueError(f"{workflow.value} takes a team (agents), not a single assistant")
         team = config.team(workflow)
         selection = agents if agents is not None else team.agents
         pinned = agents is None and selection is None and bool(team.agent_slots)
@@ -313,14 +530,16 @@ def assign(config: Config, workflow, pool: AgentPool, *, agents: list[str] | Non
             seats = [slot.model_copy(deep=True) for slot in team.agent_slots]
             dedicated = team.supervisor_backend
         else:
-            if selection is None:
-                selection = [pool.first()] * (team.parallel_agents or 1)
-            seats = pool.seats(list(selection))
+            if implicit is not None:
+                selection = [implicit] * (team.parallel_agents or 1)
+            with implicit_errors(implicit, workflow):
+                seats = pool.seats(list(selection))
             chosen = supervisor if supervisor is not None else team.supervisor
             dedicated = pool.get(chosen).backend if chosen else None
             data[workflow.value].update(agents=list(selection), supervisor=chosen)
-        seats = [slot.model_copy(update={"backend": _override(config, slot.backend, model, reasoning_effort)})
-                 for slot in seats]
+        with implicit_errors(implicit, workflow):
+            seats = [slot.model_copy(update={"backend": _override(config, slot.backend, model, reasoning_effort)})
+                     for slot in seats]
         if dedicated is not None:
             dedicated = _override(config, dedicated, model, reasoning_effort)
         data[workflow.value].update(
@@ -329,14 +548,15 @@ def assign(config: Config, workflow, pool: AgentPool, *, agents: list[str] | Non
         )
         data["backend"] = seats[0].backend.model_dump()
     else:
-        if agents is not None or supervisor is not None:
-            raise ValueError(f"{workflow.value} uses one assistant; choose it with agent")
         settings = getattr(config, workflow.value)
-        chosen = agent or settings.agent or pool.first()
+        chosen = agent or settings.agent or implicit
         data[workflow.value]["agent"] = chosen
-        data["backend"] = _override(config, pool.get(chosen).backend, model, reasoning_effort).model_dump()
+        with implicit_errors(implicit, workflow):
+            data["backend"] = _override(config, pool.get(chosen).backend, model, reasoning_effort).model_dump()
     result = Config.model_validate(data)
-    ensure_billing_allowed(result, workflow)
+    billed = implicit is not None and pool.entries[implicit][0].backend.uses_api_key
+    with implicit_errors(implicit if billed else None, workflow):
+        ensure_billing_allowed(result, workflow)
     return result
 
 
@@ -347,6 +567,20 @@ def task_backends(config: Config, workflow) -> list[BackendConfig]:
         team = config.team(workflow)
         return team.configured_backends or [config.backend]
     return [config.backend]
+
+
+def login_homes(config: Config, workflow, root) -> set[Path]:
+    """The ChatGPT login directories the routes of a pinned task sign in from."""
+    return {CodexIdentity(root, backend.codex_identity).home for backend in task_backends(config, workflow)
+            if backend.mode == "codex" and backend.codex_auth == "chatgpt"}
+
+
+def busy_login(runs: Iterable, home: Path, root, running) -> str | None:
+    """A running task whose ChatGPT route signs in from ``home``: that login must not change."""
+    for run in runs:
+        if home in login_homes(Config.model_validate(run.config), run.workflow, root) and running(run.id):
+            return run.id
+    return None
 
 
 def ensure_billing_allowed(config: Config, workflow) -> None:
@@ -364,7 +598,7 @@ def team_summary(config: Config, workflow) -> dict:
     workflow = Workflow(workflow)
     if not workflow.team:
         backend = config.backend
-        return {"agent": getattr(config, workflow.value).agent or DEFAULT_AGENT,
+        return {"agent": getattr(config, workflow.value).agent or FORMER_BUILTIN,
                 "mode": backend.mode, "model": backend.model,
                 "reasoning_effort": backend.reasoning_effort,
                 "reasoning_mode": backend.chat.reasoning_mode if backend.mode == "chat" else None}
@@ -378,8 +612,8 @@ def team_summary(config: Config, workflow) -> dict:
 
     seats = [{"id": slot.id, "agent": slot.agent, "label": slot.label, **describe(slot.backend)}
              for slot in team.agent_slots] or [
-        {"id": DEFAULT_AGENT if index == 0 else f"{DEFAULT_AGENT}-{index + 1}",
-         "agent": DEFAULT_AGENT, "label": None, **describe(config.backend)}
+        {"id": FORMER_BUILTIN if index == 0 else f"{FORMER_BUILTIN}-{index + 1}",
+         "agent": FORMER_BUILTIN, "label": None, **describe(config.backend)}
         for index in range(team.parallel_agents or 1)]
     return {
         "seats": seats, "agents": team.agents,

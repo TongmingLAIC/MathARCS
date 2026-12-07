@@ -1,6 +1,7 @@
 """Selection disclosures must survive freezing without pretending to certify meaning."""
 
 import pytest
+from agents import pooled
 
 from matharcs.config import Config
 from matharcs.find.discovery import problem_fingerprint
@@ -73,7 +74,9 @@ def test_checked_redirect_endpoints_can_match_the_original_source(verified):
 def test_find_prompts_of_both_transports_request_statement_risks(store, mode):
     config = Config()
     config.backend.mode = mode
-    run = Orchestrator(store).create(config, workflow=Workflow.FIND)
+    # Pooled after the route is chosen, so the task's agent really uses this transport.
+    run = Orchestrator(store).create(pooled(config), workflow=Workflow.FIND)
+    assert run.mode == mode
     prompt = build_native_prompt(run, 120)
     assert GUIDANCE[Phase.FIND] in prompt
     for field in ("source_statement", "scope_relation", "scope_description", "prior_work_summary", "statement_risks"):

@@ -9,6 +9,7 @@ import time
 import tomllib
 
 import pytest
+from agents import AGENT, pooled
 from fake_app_server import PREAMBLE
 from test_native import FAKE_NATIVE
 
@@ -253,7 +254,8 @@ def assert_key_never_saved(store):
 def test_api_exec_continues_native_session_and_never_saves_key(store, api_codex):
     # A declared but inactive Responses peer makes its key an explicit exclusion.
     peer = Agent(id="peer", backend=BackendConfig(mode="chat", chat={"api_key_env": "PEER_KEY"}))
-    config = Config(backend=api_codex, agents=[peer])
+    config = pooled(Config(backend=api_codex))
+    config.agents.append(peer)
     config.budget.max_iterations = 2
     engine = Orchestrator(store)
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
@@ -268,7 +270,8 @@ def test_api_exec_continues_native_session_and_never_saves_key(store, api_codex)
     assert len(invocations) == 3
     assert all(item["selected_key"] and not item["shell_key"] for item in invocations)
     assert "resume" not in invocations[0]["args"] and all("resume" in item["args"] for item in invocations[1:])
-    assert {item["home"] for item in invocations} == {str(store.root / ".matharcs" / "codex-api-home")}
+    # The pool agent's own API home, never a login directory.
+    assert {item["home"] for item in invocations} == {str(store.root / ".matharcs" / "codex-api-accounts" / AGENT)}
     assert_key_never_saved(store)
 
 
@@ -327,7 +330,7 @@ def test_bounded_codex_removes_api_key_peers_for_both_transports(store, monkeypa
 @pytest.mark.parametrize("budget", [{"allow_api_billing": False}, {"max_external_cost_usd": 0}])
 def test_zero_cost_restriction_blocks_codex_api_before_creation(store, workflow, budget):
     # The 0.1 zero-cost limit is read as the same refusal of every API-billed route.
-    config = Config.model_validate({"backend": {"codex_auth": "api_key"}, "budget": budget})
+    config = pooled(Config.model_validate({"backend": {"codex_auth": "api_key"}, "budget": budget}))
     assert config.budget.allow_api_billing is False
     with pytest.raises(ValueError, match="allow_api_billing"):
         Orchestrator(store).create(config, None if workflow == Workflow.FIND else problem(), workflow=workflow)
@@ -347,7 +350,7 @@ def test_zero_cost_restriction_blocks_codex_api_peer_of_subscription_primary(sto
 
 def test_native_resume_rejects_authentication_change(store):
     engine = Orchestrator(store)
-    run = engine.create(Config(), problem(), workflow=Workflow.SOLVE)
+    run = engine.create(pooled(Config()), problem(), workflow=Workflow.SOLVE)
     config = Config.model_validate(run.config)
     config.backend.codex_auth = "api_key"
     with pytest.raises(ValueError, match="keeps its agent, account and model"):

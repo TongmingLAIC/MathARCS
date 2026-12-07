@@ -7,7 +7,7 @@ import sys
 import types
 
 import pytest
-from agents import LEAN, STATEMENT, TeamBackend, fake_lean
+from agents import AGENT, LEAN, STATEMENT, TeamBackend, fake_lean, pooled
 
 from matharcs.config import Agent, BackendConfig, Config
 from matharcs.find.discovery import problem_fingerprint
@@ -95,7 +95,7 @@ def reviewed(store, config):
     })
     team.campaign.summary = "One partial result; the missing lemma stays open."
     team.workers["primary"] = SolveWorker(id="primary", group="algebra", mode="peer", objective="Prove it.",
-                                          slot_id="default", session_id="old-solver-session")
+                                          slot_id=AGENT, session_id="old-solver-session")
     team.supervisor_session_id = "old-supervisor-session"
     source.state, source.phase = State.COMPLETED, Phase.REPORT
     source.stop_reason = "Solve concluded with partial results; the problem is not accepted as solved"
@@ -236,11 +236,11 @@ def test_capture_freezes_a_dossier_of_the_saved_records(store, reviewed):
 def test_capture_includes_named_sources_not_credentials_or_raw_events(store, reviewed):
     config, engine, source = reviewed
     base = store.run_dir(source.id)
-    source.native.solve_team.workers["slot-default-2"] = SolveWorker(
-        id="slot-default-2", group="algebra", mode="peer", objective="Check it.")
+    source.native.solve_team.workers["slot-agent-2"] = SolveWorker(
+        id="slot-agent-2", group="algebra", mode="peer", objective="Check it.")
     wanted = ["workspace/proof/Main.lean", "workspace/notes/math.md", "workspace/notes.md",
               "workspace/research-notes.md", "workspace/proof.md", "workspace/paper/draft.tex",
-              "solve-workspaces/slot-default-2/notes/peer.md", "solve-workspaces/slot-default-2/proof.md"]
+              "solve-workspaces/slot-agent-2/notes/peer.md", "solve-workspaces/slot-agent-2/proof.md"]
     for path in wanted:
         atomic_write(base / path, "Mathematical content")
     atomic_write(base / "solve/summary.md", "Saved synthesis")
@@ -606,10 +606,17 @@ def test_recover_queued_editor_result_does_not_repeat_inference(store, reviewed,
     assert result.iteration == 1
 
 
-def chat_config(config):
+def chat_route(config):
+    """Move a configuration's route to the Responses API, on a fixture model."""
     config.backend.mode = "chat"
     config.backend.model = "fixture-model"
     return config
+
+
+def chat_config(config):
+    """A test configuration whose pool agent is a Responses API agent."""
+    # The pool agent is a copy of the route, so it is seated again after the change.
+    return pooled(chat_route(config))
 
 
 def test_chat_has_explicit_bounded_inline_context(store, reviewed, monkeypatch):
@@ -639,7 +646,9 @@ def test_chat_context_omits_optional_files_beyond_its_limit(store, reviewed, mon
 
 def test_chat_limit_applies_to_an_assistant_selected_from_the_pool(store, reviewed, monkeypatch):
     config, engine, source = reviewed
-    config.agents = [Agent(id="writer", backend=BackendConfig(mode="chat", model="fixture-model"))]
+    # The pool's first agent is a Codex agent; the assistant chosen by id is not.
+    writer = Agent(id="writer", backend=BackendConfig(mode="chat", model="fixture-model"))
+    config.agents = [*config.agents, writer]
     monkeypatch.setattr(organization, "CHAT_MAX_BYTES", 20)
     with pytest.raises(ValueError, match="dossier exceeds the selected agent's organization limit"):
         engine.organize(config, source.id, agent="writer")
@@ -782,8 +791,9 @@ def test_chat_checks_frozen_dossier_limit_before_inference(store, reviewed, monk
     config, engine, source = reviewed
     local = engine.organize(config, source.id)
     # A saved task keeps its agent: an organization cannot be moved to another transport later.
+    # (Only its pinned route changes here; a run's pinned configuration is never pooled again.)
     with pytest.raises(ValueError, match="keeps its agent, account and model"):
-        engine.resume(local.id, config=chat_config(Config.model_validate(local.config)))
+        engine.resume(local.id, config=chat_route(Config.model_validate(local.config)))
     run = engine.organize(chat_config(config), source.id)
     backend = Editor()
     engine.backend_override = backend

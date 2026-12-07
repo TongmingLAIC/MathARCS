@@ -141,11 +141,7 @@ class WorkBackend:
             )
             status = (result.stdout + result.stderr).strip()
             if result.returncode != 0 or "chatgpt" not in status.lower():
-                raise ValueError(
-                    "This agent is not signed in with ChatGPT in the workspace's isolated account "
-                    "storage. Sign in on the Agent pool page or with `matharcs agents login`; "
-                    "your normal Codex CLI / IDE login is separate."
-                )
+                raise ValueError(not_signed_in(self.config.codex_identity))
         result = subprocess.run(
             [executable, *self.help_command, "--help"],
             text=True,
@@ -208,3 +204,21 @@ class WorkBackend:
         for name in credentials:
             result.extend(["-c", f'shell_environment_policy.set.{name}=""'])
         return result
+
+
+def not_signed_in(namespace: str | None) -> str:
+    """Why a ChatGPT route cannot run yet, and how to sign it in. Never the normal Codex login."""
+    if namespace is None:
+        return ("This agent or task uses the workspace's original login (.matharcs/codex-home), which "
+                "is not signed in with ChatGPT. Add an agent with codex_identity: default (`matharcs "
+                "agents add <id> --account default`) if none uses it, and sign that agent in; your "
+                "normal Codex CLI / IDE login is separate.")
+    if namespace == "default":
+        # Pinned by an earlier version under that literal name; `default` now names the original login.
+        return ("This task uses the login in .matharcs/codex-accounts/default, which is not signed in "
+                "with ChatGPT; an earlier version kept it under that name, and no pool agent can sign "
+                "it in again. Start a new task with a signed-in agent; your normal Codex CLI / IDE "
+                "login is separate.")
+    return ("This agent is not signed in with ChatGPT in the workspace's isolated account storage. "
+            "Sign it in on the Agent pool page or with `matharcs agents login <agent-id>`; your normal "
+            "Codex CLI / IDE login is separate.")

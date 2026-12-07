@@ -230,14 +230,10 @@ class ModelCatalog:
         from matharcs.config import ChatConfig
 
         if provider == "codex":
-            data = {
-                "command": config.backend.codex_command, "profile": config.backend.codex_profile,
-                "identity": config.backend.codex_identity,
-                "auth": config.backend.codex_auth, "key_env": config.backend.codex_api_key_env,
-            }
-            credential = os.environ.get(config.backend.codex_api_key_env, "") if (
-                config.backend.codex_auth == "api_key"
-            ) else ""
+            # The catalog is read without a login (.matharcs/codex-catalog), so every Codex
+            # route with this command and authentication shares it, whichever login it uses.
+            data = {"command": config.backend.codex_command, "auth": config.backend.codex_auth}
+            credential = ""
         else:
             profile = config.model_providers.get(provider)
             chat = profile.chat if profile else (

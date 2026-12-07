@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from matharcs.providers.pool import AgentPool, workspace_config
+from matharcs.config import load_config
+from matharcs.providers.pool import AgentPool
 from matharcs.storage.core import Store
 from matharcs.web.agent_window import AgentWindows
 from matharcs.web.jobs import Jobs
@@ -27,7 +28,7 @@ class WebService:
         self.operations = WorkflowOperations(self.store, self.jobs, lambda: self.config())
 
     def config(self):
-        return workspace_config(self.store.root, self.config_path)
+        return load_config(self.store.root, self.config_path)
 
     def summary(self, run):
         return self.queries.summary(run)

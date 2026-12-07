@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from matharcs.cli import app
 from matharcs.web import lifecycle, startup
 from matharcs.web.service import WebService, workspace_key
+from matharcs.web.settings import INSTANCE_PROTOCOL
 
 
 @pytest.fixture(autouse=True)
@@ -141,6 +142,21 @@ def test_status_discovers_unregistered_frontend_with_only_instance_get(
         assert server.csrf_token not in result.output
         assert workspace_files(tmp_path) == before
         assert not (tmp_path / ".matharcs" / "ui-servers").exists()
+        assert client.get("/api/instance").status_code == 200
+
+
+def test_status_names_a_frontend_another_version_started_without_counting_it(tmp_path):
+    with frontend(tmp_path, protocol=INSTANCE_PROTOCOL - 1) as (client, process, port):
+        before = workspace_files(tmp_path)
+
+        result = status_cli(tmp_path)
+
+        assert result.exit_code == 0, result.output
+        assert "Status: no reachable UI server" in result.output and reported_ports(result.output) == []
+        assert f"Other version on port {port}:" in result.output
+        assert "matharcs serve --stop" in result.output
+        assert workspace_files(tmp_path) == before
+        assert process.poll() is None
         assert client.get("/api/instance").status_code == 200
 
 

@@ -1,6 +1,7 @@
 """Browser request contracts for full-budget Solve; never call a model or real account."""
 
 import pytest
+from agents import pooled
 from test_web import SIGNED_IN, serving
 from test_web import web as web
 
@@ -43,9 +44,12 @@ def test_resume_preserves_omitted_full_budget_policy_and_accepts_explicit_toggle
     config = web.config()
     config.budget.solve_until_budget_exhausted = saved_flag
     config.backend.model = "saved-research-model"
-    run = Orchestrator(web.store).create(config, problem=Problem(
+    # Seated after the edit: the pinned route differs from the workspace's own agent, so the
+    # resume check below shows the saved route is kept rather than read again from the pool.
+    run = Orchestrator(web.store).create(pooled(config), problem=Problem(
         id="test-addition", title="Addition identity", statement="For every natural n, n + 0 = n.",
     ), workflow=Workflow.SOLVE)
+    assert run.config["backend"]["model"] == "saved-research-model"
     run.elapsed_seconds = 1200
     team = run.native.solve_team
     team.supervisor_session_id = "test-saved-supervisor-session"

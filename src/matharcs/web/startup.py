@@ -75,9 +75,15 @@ def start_server(root, config_path, preferred_port, access, excluded_ports=()):
         except OSError as exc:
             if exc.errno != errno.EADDRINUSE:
                 raise
-            if existing_instance(port) == expected:
+            instance = existing_instance(port)
+            if instance == expected:
                 return None, port
-            print(f"Port {port} is in use; trying the next port.", flush=True)
+            other_version = (isinstance(instance, dict) and instance.get("application") == "MathARCS"
+                             and instance.get("workspace_key") == expected["workspace_key"]
+                             and instance.get("protocol") != INSTANCE_PROTOCOL)
+            print(f"Port {port} is in use; trying the next port."
+                  + (" It has this workspace's UI server from another version of MathARCS; close it "
+                     "with matharcs serve --stop." if other_version else ""), flush=True)
             port += 1
             continue
         try:

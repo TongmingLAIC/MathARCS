@@ -2,11 +2,13 @@
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 
 import pytest
+from agents import AGENT, pooled
 from fake_app_server import PREAMBLE
 
 from matharcs.config import BackendConfig, Config
@@ -103,6 +105,7 @@ def native(command, root):
 
 def test_codex_invokes_real_process_and_accounts_reported_usage(store, config, fake_codex):
     config.backend.codex_command = fake_codex
+    pooled(config)  # The pool agent is a copy of the route; seat the edited one.
     config.budget.max_iterations = 2
     engine = Orchestrator(store)
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
@@ -132,8 +135,20 @@ def test_codex_invokes_real_process_and_accounts_reported_usage(store, config, f
 def test_work_requires_chatgpt_login(fake_codex, tmp_path, monkeypatch, behavior):
     monkeypatch.setenv("MATHARCS_FAKE_BEHAVIOR", behavior)
     backend = WorkBackend(BackendConfig(codex_command=fake_codex), root=tmp_path)
-    with pytest.raises(ValueError, match="not signed in with ChatGPT"):
+    with pytest.raises(ValueError, match="not signed in with ChatGPT") as refused:
         backend.check()
+    # No namespace: the workspace's original login, and how an agent adopts it; never the normal login.
+    assert ".matharcs/codex-home" in str(refused.value) and "--account default" in str(refused.value)
+    named = WorkBackend(BackendConfig(codex_command=fake_codex, codex_identity="lab"), root=tmp_path)
+    with pytest.raises(ValueError, match="not signed in with ChatGPT") as refused:
+        named.check()
+    assert "matharcs agents login <agent-id>" in str(refused.value) and "codex-home" not in str(refused.value)
+    # The literal `default` an earlier version pinned: that directory, which no pool agent reaches.
+    former = WorkBackend(BackendConfig(codex_command=fake_codex, codex_identity="default"), root=tmp_path)
+    with pytest.raises(ValueError, match="not signed in with ChatGPT") as refused:
+        former.check()
+    assert ".matharcs/codex-accounts/default" in str(refused.value)
+    assert "no pool agent can sign it in again" in str(refused.value) and "agents login" not in str(refused.value)
 
 
 def test_work_missing_installation_has_clear_error(tmp_path):
@@ -143,6 +158,14 @@ def test_work_missing_installation_has_clear_error(tmp_path):
     assert not result.invoked
     assert "No working Codex CLI found" in result.error and "/missing/codex" not in result.error
     assert not (tmp_path / "attempt").exists()
+
+
+def test_the_lookup_stops_at_the_test_guard_before_any_installed_codex(codex_guard):
+    # The lookup skips a broken `codex` on PATH; the guard must end it, so no test can reach a
+    # real Codex CLI installed further along PATH.
+    guard = str(codex_guard / "codex")
+    assert resolve_codex("codex") == guard
+    assert subprocess.run([guard, "login"], capture_output=True).returncode == 97
 
 
 def test_codex_lookup_uses_child_path(fake_codex, tmp_path, monkeypatch):
@@ -171,6 +194,7 @@ def test_codex_lookup_skips_broken_platform_launcher(fake_codex, tmp_path):
 def test_rate_limit_preserves_run_without_backend_switch(store, config, fake_codex, monkeypatch):
     monkeypatch.setenv("MATHARCS_FAKE_BEHAVIOR", "rate")
     config.backend.codex_command = fake_codex
+    pooled(config)
     engine = Orchestrator(store)
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
     assert run.state == State.RATE_LIMITED
@@ -183,6 +207,7 @@ def test_rate_limit_preserves_run_without_backend_switch(store, config, fake_cod
 def test_failure_is_charged_and_never_retried(store, config, fake_codex, monkeypatch):
     monkeypatch.setenv("MATHARCS_FAKE_BEHAVIOR", "error")
     config.backend.codex_command = fake_codex
+    pooled(config)
     engine = Orchestrator(store)
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
     assert run.state == State.FAILED
@@ -198,6 +223,7 @@ def test_provider_refusal_is_reported_once_in_the_providers_own_words(store, con
     """Codex wraps the provider's JSON reply in JSON; a reader gets the sentence and its code."""
     monkeypatch.setenv("MATHARCS_FAKE_BEHAVIOR", "refused")
     config.backend.codex_command = fake_codex
+    pooled(config)
     engine = Orchestrator(store)
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
     assert run.state == State.FAILED and run.last_error == REFUSAL
@@ -250,6 +276,7 @@ def test_connection_test_goes_through_the_agents_real_route(fake_codex, tmp_path
 def test_missing_usage_stops_requested_token_budget(store, config, fake_codex, monkeypatch):
     monkeypatch.setenv("MATHARCS_FAKE_BEHAVIOR", "no_usage")
     config.backend.codex_command = fake_codex
+    pooled(config)
     config.budget.max_input_tokens = 100
     engine = Orchestrator(store)
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
@@ -261,6 +288,7 @@ def test_missing_usage_stops_requested_token_budget(store, config, fake_codex, m
 
 def test_token_threshold_is_checked_between_calls(store, config, fake_codex):
     config.backend.codex_command = fake_codex
+    pooled(config)
     config.budget.max_input_tokens = 20
     engine = Orchestrator(store)
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
@@ -273,6 +301,7 @@ def test_token_threshold_is_checked_between_calls(store, config, fake_codex):
 def test_stop_active_work_kills_child_and_checkpoints(store, config, fake_codex, monkeypatch):
     monkeypatch.setenv("MATHARCS_FAKE_BEHAVIOR", "slow")
     config.backend.codex_command = fake_codex
+    pooled(config)
     engine = Orchestrator(store)
     run = engine.create(config, workflow=Workflow.FIND)
     thread = threading.Thread(target=engine.drive, args=(run.id,))
@@ -330,6 +359,7 @@ def test_failed_auth_is_not_cached_as_ready(fake_codex, tmp_path, monkeypatch):
 
 def test_resume_keeps_previous_attempt_logs(store, config, fake_codex, monkeypatch):
     config.backend.codex_command = fake_codex
+    pooled(config)
     config.budget.max_iterations = 2
     monkeypatch.setenv("MATHARCS_FAKE_BEHAVIOR", "error")
     engine = Orchestrator(store)
@@ -371,12 +401,13 @@ def test_checks_and_execution_use_workspace_account(
     monkeypatch.setenv("MATHARCS_FAKE_ENV_LOG", str(log))
     config.backend.mode = "codex"
     config.backend.codex_command = fake_codex
+    pooled(config)
     config.budget.max_iterations = 1
     engine = Orchestrator(store)
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
     assert run.iteration == 1
     entries = [json.loads(line) for line in log.read_text().splitlines()]
-    isolated_home = store.root / ".matharcs" / "codex-home"
+    isolated_home = store.root / ".matharcs" / "codex-accounts" / AGENT
     assert len(entries) == 4  # version, login status, help, research
     assert all(entry["home"] == str(isolated_home) for entry in entries)
     assert all(not entry["api_key_present"] for entry in entries)

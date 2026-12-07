@@ -139,6 +139,8 @@ def alternate_config(tmp_path, monkeypatch, auth="chatgpt"):
     path = tmp_path / "alternate.yaml"
     path.write_text(yaml.safe_dump({
         "backend": {"codex_auth": auth, "codex_api_key_env": "OWN_CREDENTIAL"},
+        # Its own pool agent comes before every agent of .matharcs/agents.json.
+        "agents": [{"id": "agent", "backend": {"codex_auth": auth, "codex_api_key_env": "OWN_CREDENTIAL"}}],
         "model_providers": {"unused": {"label": "Unused", "chat": {
             "base_url": "https://unused.example.invalid/v1", "tools": [],
             "api_key_env": "ALTERNATE_ONLY_CREDENTIAL",
@@ -181,14 +183,17 @@ def test_runtime_carries_explicit_configuration_into_actual_backend(
     result = engine.drive(run.id)
     assert result.state == State.PAUSED
     assert len(observed) == 1
-    # Reading exclusions selects no saved route: the task runs the explicit configuration's
-    # own default agent, and a team is that agent alone.
+    # Reading exclusions selects no saved route: the task runs the first agent of the explicit
+    # configuration's pool, its own, and a team is that agent alone.
     pinned = [(name, seat) for name in ("solve", "formalize")
               for seat in result.config[name]["agent_slots"]]
     assert [(name, seat["id"], seat["agent"]) for name, seat in pinned] == (
-        [(workflow.value, "default", "default")] if workflow.team else []
+        [(workflow.value, "agent", "agent")] if workflow.team else []
     )
-    assert not result.config["agents"] and result.config["solve"]["supervisor_backend"] is None
+    if not workflow.team:
+        assert result.config[workflow.value]["agent"] == "agent"
+    assert [agent["id"] for agent in result.config["agents"]] == ["agent"]
+    assert result.config["solve"]["supervisor_backend"] is None
     for route in [result.config["backend"], *(seat["backend"] for _, seat in pinned)]:
         assert (route["codex_auth"], route["codex_api_key_env"]) == (auth, "OWN_CREDENTIAL")
 
@@ -210,11 +215,11 @@ def test_web_explicit_config_account_and_api_preflight_share_exclusions(
 
 
 def test_every_declared_connection_names_its_key_variable(tmp_path, saved_connections):
-    # The default agent, pool agents of config.yaml and of the browser's pool file, provider
-    # profiles, and the seats and supervisors a 0.1 config.yaml defined inline for both team
-    # workflows, which are read as pool agents too.
+    # config.yaml's backend (the template new agents start from, no agent itself), pool agents of
+    # config.yaml and of the browser's pool file, provider profiles, and the seats and supervisors
+    # a 0.1 config.yaml defined inline for both team workflows, which are read as pool agents too.
     assert AgentPool.load(tmp_path, load_config(tmp_path)).ids() == [
-        "default", "pool-codex", "pool-responses", "unused", "solve-supervisor", "prover",
+        "pool-codex", "pool-responses", "unused", "solve-supervisor", "prover",
         "formalize-supervisor", "inactive-codex", "inactive-responses",
     ]
     assert saved_connections - {"OWN_CREDENTIAL"} <= known_credential_env_names(tmp_path)

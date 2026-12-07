@@ -145,9 +145,9 @@ formalize:
 以及由控制器根据证据写下的结果表述。比较不同配置时，一次只改变一个因素：
 
 ```bash
-matharcs solve --problem P --agents default                 --budget-time 1h
-matharcs solve --problem P --agents default,default,default --budget-time 1h
-python scripts/compare_teams.py --problem P --team default --team default,default --minutes 60
+matharcs solve --problem P --agents codex-a                 --budget-time 1h
+matharcs solve --problem P --agents codex-a,codex-a,codex-a --budget-time 1h
+python scripts/compare_teams.py --problem P --team codex-a --team codex-a,codex-a --minutes 60
 ```
 
 计数和耗时只是观测值，不是数学能力的评分。

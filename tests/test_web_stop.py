@@ -17,17 +17,21 @@ from typer.testing import CliRunner
 from matharcs.cli import app
 from matharcs.web import lifecycle
 from matharcs.web.service import WebService, workspace_key
+from matharcs.web.settings import INSTANCE_PROTOCOL
 
 FRONTEND = """
 import json
 import sys
 from pathlib import Path
 
+import matharcs.web.server
 from matharcs.web.account import CodexAccount
 from matharcs.web.startup import serve
 
 # This fixture must never inspect a real login or start account RPC.
 CodexAccount.status = lambda self: json.loads(sys.argv[4])
+if len(sys.argv) > 5:  # A server that another version of MathARCS started.
+    matharcs.web.server.INSTANCE_PROTOCOL = int(sys.argv[5])
 serve(Path(sys.argv[1]), Path(sys.argv[2]) if sys.argv[2] else None, port=int(sys.argv[3]))
 """
 
@@ -39,12 +43,12 @@ def isolated_discovery(monkeypatch):
 
 
 @contextmanager
-def frontend(root, *, config_path=None, port=0):
+def frontend(root, *, config_path=None, port=0, protocol=None):
     """Use the production serving loop and keep a precise process handle for cleanup."""
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".log") as log:
         process = subprocess.Popen(
             [sys.executable, "-c", FRONTEND, str(root), str(config_path or ""), str(port),
-             json.dumps(SIGNED_IN)],
+             json.dumps(SIGNED_IN), *([str(protocol)] if protocol is not None else [])],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
         )
         try:
@@ -240,7 +244,20 @@ def test_stale_record_before_current_record_does_not_block_shutdown(tmp_path):
         assert record["token"] not in result.output
 
 
-def test_unregistered_older_frontend_requires_restart_without_being_stopped(tmp_path):
+def test_cli_stop_closes_a_frontend_another_version_started(tmp_path):
+    # It serves this version's page files, which send it no change; it must still be closable.
+    with frontend(tmp_path, protocol=INSTANCE_PROTOCOL - 1) as (client, process, port):
+        assert client.get("/api/instance").json()["protocol"] == INSTANCE_PROTOCOL - 1
+        result = stop_cli(tmp_path)
+        assert result.exit_code == 0, result.output
+        assert f"Stopped UI server on port {port}" in result.output
+        assert process.wait(timeout=5) == 0
+
+
+@pytest.mark.parametrize("version", ["this", "another"])
+def test_unregistered_older_frontend_requires_restart_without_being_stopped(tmp_path, monkeypatch, version):
+    if version == "another":
+        monkeypatch.setattr("matharcs.web.server.INSTANCE_PROTOCOL", INSTANCE_PROTOCOL - 1)
     with serving(WebService(tmp_path)) as (client, server):
         result = stop_cli(tmp_path, port=server.server_port)
         assert result.exit_code != 0

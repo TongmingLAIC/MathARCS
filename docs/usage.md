@@ -17,6 +17,8 @@ pip install -e ".[dev,research]"
 | Formalize | Lean 4 (`lean`, `leanchecker`), `bwrap` (bubblewrap) and `prlimit`; a prebuilt Mathlib for most mathematics — [details](workflows.md#formalize) |
 | PDF manuscripts | `pip install -e ".[reports]"` and `playwright install chromium` |
 
+A new workspace has no agents yet: add one and sign it in, on the **Agent pool** page or with
+`matharcs agents add <id>` and `matharcs agents login <id>` ([Agents](agents.md)).
 `matharcs doctor` reports what is ready locally: each pool agent, and the Lean check environment.
 `matharcs agents test` then asks each agent's provider for one minimal reply.
 
@@ -26,14 +28,27 @@ pip install -e ".[dev,research]"
 matharcs serve            # prints the address; --open opens it, --port picks a port
 ```
 
-The workspace is the directory you run it in (or `--root DIR`, placed before `serve`). It has
-four sections:
+The workspace is the directory you run it in (or `--root DIR`, placed before `serve`). The page
+opens on the **Overview**; four more sections sit under *Research* and *Resources*:
 
-- **New task** — pick a stage of the pipeline, fill in its input, seat agents, start.
+- **Overview** — its head offers *New task* (*Add an agent* while the pool is empty). Figures:
+  runs *Running* and needing *Attention* (failed, interrupted, paused or rate-limited), which
+  open the Runs list under the same filter; results by evidence level; the pool. Below them are
+  the research pipeline (each stage's runs and the most it can establish), recent runs, and
+  next steps: an accepted proof no Formalize task has started from, and every kernel-checked
+  formalization, whose Lean statement waits for you to read. The overview reads no sign-in or
+  usage itself; it shows what the Agent pool page has read.
+- **New task** — pick a stage of the pipeline, fill in its input, seat agents, start. The
+  summary beside the form names the seats as the run will number them and the most evidence
+  the stage can establish.
 - **Runs** — every run as an experiment record: the evidence ladder, the team and proof
-  board, results, live activity, the full record. *Formalize this* and *Write up* start the
+  board, results, live activity, the full record. The list filters by state (All, Running,
+  Attention, Finished) and searches titles and IDs. *Formalize this* and *Write up* start the
   next stage from a finished run.
-- **Agent pool** — add agents and sign them in. [Agents](agents.md).
+- **Agent pool** — add agents and sign them in; a summary counts them by kind, the ChatGPT
+  logins signed in and, once you check usage, the logins out of it. Signed in means the
+  credentials are kept in this workspace; *Test connection* checks whether the provider
+  accepts them. [Agents](agents.md).
 - **Problems** — problems you typed, imported or chose from Find.
 
 Tasks run in detached background workers. Closing the page or the server does not stop them.
@@ -44,7 +59,10 @@ Tasks run in detached background workers. Closing the page or the server does no
 | `matharcs serve --stop` | close them (all ports, or one with `--port`); research workers keep running |
 | `matharcs serve --wsl-direct` | also accept the Windows host of a WSL machine; the default is loopback only |
 
-Use the same `--root` / `--config` with `--status` and `--stop` as you used to start.
+Use the same `--root` / `--config` with `--status` and `--stop` as you used to start. After
+updating MathARCS, run `matharcs serve --stop` once: a server the earlier version started still
+serves the updated page, which then says so and sends it no changes. `--status` names such a
+server, and `--stop` closes it too.
 
 ## Commands
 
@@ -54,12 +72,13 @@ Global options go first: `matharcs --root DIR --config FILE <command>`.
 
 ```bash
 matharcs solve --prompt "Prove that for every n ≥ 1 ..."
-matharcs solve --problem odd-sum --agents default,default,codex-b --supervisor api --budget-time 3h
+matharcs solve --problem odd-sum --agents codex-a,codex-a,codex-b --supervisor api --budget-time 3h
 matharcs solve --from-find run-xxxxxxxxxxxx --problem <id from its shortlist>
 ```
 
 `--agents` lists seats as pool ids; repeat an id for several sessions of the same agent.
-Without it the team is `solve.agents` from `config.yaml` (one `default` seat if unset).
+Without it the team is `solve.agents` from `config.yaml` (one seat of the first pool agent if
+unset).
 `--message` gives the team a direction (a method to try first, what to emphasize); the
 problem statement is never changed by it. Other options: `--max-calls`, `--max-groups`,
 `--full-budget`, `--model`, `--reasoning-effort` (one-run overrides applied to every
@@ -74,16 +93,19 @@ matharcs formalize --problem odd-sum --proof examples/odd_sum.proof.md
 matharcs formalize --problem add-zero                      # statement only: find the proof too
 ```
 
-Team options are the same as for Solve. Seats must be Codex agents; the supervisor may be any.
+Team options are the same as for Solve; without `--agents` the team is `formalize.agents`
+(one seat of the first Codex agent in the pool if unset). Seats must be Codex agents; the
+supervisor may be any.
 
 ### Solve then Formalize
 
 ```bash
-matharcs run --prompt "..." --agents default,default --budget-time 2h
+matharcs run --prompt "..." --agents codex-a,codex-a --budget-time 2h
 ```
 
 Runs Solve, and formalizes the result only if the supervisor accepted a complete proof.
-The time budget applies to each stage.
+The time budget applies to each stage. Before Solve starts, it checks that Formalize could
+start: its seats (`--formalize-agents`, else as for `formalize`) and the Lean check.
 
 ### Find and Organize — one assistant each
 
@@ -92,14 +114,15 @@ matharcs find --query "open conjectures in combinatorics that could be formalize
 matharcs organize --from-run run-xxxxxxxxxxxx --language en --instructions "For a combinatorics audience"
 ```
 
-`--agent ID` picks the assistant from the pool. Find ends with a shortlist and never starts
-solving. Organize accepts a Solve or a Formalize run and always writes Chinese and English.
+`--agent ID` picks the assistant from the pool (without it: `find.agent` / `organize.agent`,
+else the first pool agent). Find ends with a shortlist and never starts solving. Organize
+accepts a Solve or a Formalize run and always writes Chinese and English.
 
 ### Everything else
 
 | Command | Purpose |
 | --- | --- |
-| `matharcs agents [list\|add\|remove\|login\|test]` | manage the pool; `test` asks each provider for one minimal reply — [Agents](agents.md) |
+| `matharcs agents [list\|add\|remove\|login\|test\|usage]` | manage the pool; `test` asks each provider for one minimal reply; `usage` shows each ChatGPT login's usage left and when it resets — [Agents](agents.md) |
 | `matharcs add --statement/--file/--url` | save a problem; `--formal-target` pins the Lean proposition to prove |
 | `matharcs problems` | list saved problems |
 | `matharcs status [RUN] [--json]` | list runs, or show one |

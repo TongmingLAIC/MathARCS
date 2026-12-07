@@ -4,6 +4,7 @@ import json
 
 import pytest
 import yaml
+from agents import AGENT, pooled
 from test_web import SIGNED_IN, serving
 
 from matharcs.config import BackendConfig, Config
@@ -42,13 +43,14 @@ def test_codex_catalog_reads_pages_without_account_or_inference_calls(tmp_path):
                    {"data": [{"model": "second"}], "nextCursor": None}])
     factory_args = []
 
-    def factory(command, *, root):
-        factory_args.append((command, root))
+    def factory(command, *, root, catalog):
+        factory_args.append((command, root, catalog))
         return rpc
 
     result = codex_models("configured-codex", tmp_path, rpc_factory=factory)
     assert result == {"data": [{"model": "first"}, {"model": "second"}]}
-    assert factory_args == [("configured-codex", tmp_path)]
+    # Read in the login-free catalog home: no agent's login, and no login namespace at all.
+    assert factory_args == [("configured-codex", tmp_path, True)]
     assert [call[0] for call in rpc.calls] == ["model/list", "model/list"]
     assert rpc.calls[1][1]["cursor"] == "next-page"
     assert all(0 < call[2] <= 15 for call in rpc.calls)
@@ -76,13 +78,15 @@ PAYLOADS = [
 ]
 
 
-def configured(tmp_path, **settings):
+def configured(tmp_path, *, agents=(), **settings):
+    """config.yaml whose pool is `agent` on the configured route, followed by ``agents``."""
     config = Config()
     config.backend.model = "configured-model"
     config.backend.reasoning_effort = "high"
     # Starting a Formalize task must not depend on this machine providing Lean.
     config.formalize.lean.required = False
-    document = {**config.model_dump(mode="json"), **settings}
+    document = {**pooled(config).model_dump(mode="json"), **settings}
+    document["agents"] = [*document["agents"], *agents]
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(Config.model_validate(document).model_dump(mode="json")))
     return path
@@ -163,7 +167,7 @@ def test_model_selection_applies_to_every_selected_agent_and_resets_a_stale_effo
     service = WebService(tmp_path)
     monkeypatch.setattr(service.jobs, "launch", lambda *args, **kwargs: None)
     team = payload["workflow"] in {"solve", "formalize"}
-    choice = {"team": {"agents": ["default", "second"], "supervisor": "reviewer"}} if team else {"agent": "second"}
+    choice = {"team": {"agents": [AGENT, "second"], "supervisor": "reviewer"}} if team else {"agent": "second"}
     with serving(service, account_status=SIGNED_IN) as (client, server):
         client.headers["X-MathARCS-Token"] = server.csrf_token
         # A new model drops the effort saved for the old one instead of sending an unsupported pair.
@@ -192,6 +196,7 @@ def test_model_selection_applies_to_every_selected_agent_and_resets_a_stale_effo
     # The pool entries themselves are untouched by one-run selections.
     saved = {agent.id: agent.backend for agent in service.config().agents}
     assert (saved["second"].model, saved["second"].reasoning_effort) == ("second-model", "low")
+    assert (saved[AGENT].model, saved[AGENT].reasoning_effort) == ("configured-model", "high")
     assert service.config().backend.model == "configured-model"
 
 
@@ -228,7 +233,7 @@ def test_one_run_effort_must_respect_the_providers_declared_efforts(tmp_path, mo
     if workflow == "solve":
         # Both as a seat and as the dedicated supervisor.
         body = {"workflow": "solve", "statement": "Do not persist",
-                "team": {"agents": ["default"], "supervisor": "lab"}}
+                "team": {"agents": [AGENT], "supervisor": "lab"}}
     with serving(service, account_status=SIGNED_IN) as (client, server):
         headers = {"X-MathARCS-Token": server.csrf_token}
         # A one-run override is held to the same declared capabilities as the pool entry.
@@ -242,7 +247,9 @@ def test_one_run_effort_must_respect_the_providers_declared_efforts(tmp_path, mo
 
 
 @pytest.mark.parametrize("action", ["login", "cancel", "switch", "logout"])
-def test_account_actions_invalidate_model_catalog(tmp_path, monkeypatch, action):
+def test_account_actions_leave_the_login_free_model_catalog_alone(tmp_path, monkeypatch, action):
+    # The pool's agent has its own login; `main` adopts the workspace's original one.
+    configured(tmp_path, agents=[{"id": "main", "backend": {"mode": "codex", "codex_identity": "default"}}])
     service = WebService(tmp_path)
     calls = []
     monkeypatch.setattr("matharcs.web.server.codex_models", lambda *args: calls.append(1) or CATALOG)
@@ -252,12 +259,13 @@ def test_account_actions_invalidate_model_catalog(tmp_path, monkeypatch, action)
         assert client.get("/api/models").status_code == 200
         assert len(calls) == 1
         body = {"confirm_account_change": True} if action in {"switch", "logout"} else {}
-        # The catalog is read with the workspace's own login: the built-in `default` agent.
-        assert client.post(f"/api/agents/default/account/{action}", json=body).status_code == 200
-        account, = server.agents.accounts.values()
-        assert account.profile is None and account.calls == [action]
+        # The catalog is read in a home of its own, with no login: no account action changes it.
+        for identifier in (AGENT, "main"):
+            assert client.post(f"/api/agents/{identifier}/account/{action}", json=body).status_code == 200
+        assert sorted((account.profile or "", account.calls) for account in server.agents.accounts.values()) == [
+            ("", [action]), (AGENT, [action])]
         assert client.get("/api/models").status_code == 200
-        assert len(calls) == 2
+        assert len(calls) == 1
 
 
 def test_saving_the_agent_pool_invalidates_model_catalog(tmp_path, monkeypatch):

@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from agents import pooled
 
 from matharcs.config import Config
 from matharcs.models import Problem, Workflow
@@ -104,10 +105,10 @@ def open_attempt(store, workflow, relative="tasks/task-local/attempt-local"):
     """A run whose agent turn was in flight: an assistant's attempt, or a team worker's."""
     engine = Orchestrator(store)
     if workflow == Workflow.FIND:
-        run = engine.create(Config(), workflow=workflow)
+        run = engine.create(pooled(Config()), workflow=workflow)
         run.native.active_attempt = relative
     else:
-        run = engine.create(Config(), workflow=workflow, problem=Problem(
+        run = engine.create(pooled(Config()), workflow=workflow, problem=Problem(
             id="attempt-test", title="Open attempt", statement="Test only"))
         run.native.solve_team.active_attempts = [{
             "task_id": "task-local", "worker_id": "primary", "group": "research", "role": "research",

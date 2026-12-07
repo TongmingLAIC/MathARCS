@@ -1,7 +1,7 @@
 """The whole chain on scripted agents: Solve, Formalize, Organize, with honest evidence levels."""
 
 import pytest
-from agents import FAILING, STATEMENT, AssistantBackend, TeamBackend, fake_lean
+from agents import FAILING, STATEMENT, AssistantBackend, TeamBackend, fake_lean, pooled
 
 from matharcs.models import Level, Problem, State, Workflow
 from matharcs.runtime.orchestrator import Orchestrator
@@ -163,6 +163,7 @@ def test_stopping_a_team_cancels_a_hosted_call_whose_local_worker_is_gone(store,
             return BackendResult(BackendStatus.INTERRUPTED, invoked=True, error="Cancelled remote response")
 
     config.backend.mode = "chat"
+    pooled(config)  # the pool's agent is now a Responses API agent
     backend = Hosted()
     engine = Orchestrator(store, backend)
     run = engine.create(config, problem(), workflow=Workflow.SOLVE)

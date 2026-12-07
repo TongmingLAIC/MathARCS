@@ -1,9 +1,11 @@
 """Workspace configuration: one agent pool, and the agents each workflow draws from it.
 
-``backend`` defines the built-in ``default`` agent. ``agents`` adds more pool entries.
-Solve and Formalize select a *team* (any number of seats, optionally a dedicated
-supervisor); Find and Organize select one assistant. A run snapshot pins the resolved
-seats, so a later pool edit never moves a saved conversation to another account.
+The pool is config.yaml ``agents`` followed by ``.matharcs/agents.json``; every agent is a
+peer. ``backend`` is not an agent: it holds the settings a new agent starts from and, inside
+a saved run configuration, the pinned route. Solve and Formalize select a *team* (any number
+of seats, optionally a dedicated supervisor); Find and Organize select one assistant. A run
+snapshot pins the resolved seats, so a later pool edit never moves a saved conversation to
+another account.
 """
 
 from __future__ import annotations
@@ -19,7 +21,21 @@ from matharcs.models import Model
 
 DEFAULT_MODEL = "gpt-6-astra"
 DEFAULT_REASONING_EFFORT = "max"
-DEFAULT_AGENT = "default"
+# The login namespace of the workspace's original Codex login, kept in .matharcs/codex-home
+# (codex-api-home for API-key sessions). Earlier versions gave it to their built-in agent;
+# an agent adopts it with codex_identity: default. It is not an agent id.
+ORIGINAL_LOGIN = "default"
+ORIGINAL_LOGIN_RESERVED = (
+    "`default` names the workspace's original Codex login; give the agent another id and set "
+    "codex_identity: default (CLI: --account default) to use that login."
+)
+# A 0.1 inline Codex seat signed in under its own id, here .matharcs/codex-accounts/default.
+INLINE_DEFAULT_SEAT = (
+    "config.yaml writes a team seat named `default` inline, but `default` now names the workspace's "
+    "original Codex login (.matharcs/codex-home): give the seat another id. As a Codex seat it signed "
+    "in at .matharcs/codex-accounts/default, which no pool agent can adopt (the runs pinned to it keep "
+    "it), so under its new id it signs in anew."
+)
 IDENTIFIER = r"^[a-z][a-z0-9_-]{0,63}$"
 ENV_NAME = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
 
@@ -66,7 +82,8 @@ class BackendConfig(Model):
     model: str | None = DEFAULT_MODEL
     reasoning_effort: str | None = DEFAULT_REASONING_EFFORT
     codex_profile: str | None = None
-    # A workspace-local credential namespace, never a caller-provided filesystem path.
+    # A workspace-local credential namespace, never a caller-provided filesystem path. A pool
+    # agent's `default` (the original login) is pinned as None; stored values are never rewritten.
     codex_identity: str | None = Field(default=None, pattern=IDENTIFIER)
     codex_auth: Literal["chatgpt", "api_key"] = "chatgpt"
     codex_api_key_env: str = Field(default="OPENAI_API_KEY", pattern=ENV_NAME)
@@ -131,10 +148,9 @@ class Agent(Model):
         if backend.mode == "chat":
             if backend.codex_identity is not None:
                 raise ValueError("A Responses API agent has no Codex account")
-        elif self.id != DEFAULT_AGENT and backend.codex_identity is None:
-            # Each named agent signs in separately unless it explicitly shares a namespace:
-            # another agent's, or `default` for the built-in agent's (resolved by the pool).
-            # The default agent keeps None: the workspace's own login.
+        elif backend.codex_identity is None:
+            # Each agent signs in separately unless it explicitly shares a namespace: another
+            # agent's, or `default` for the workspace's original login (resolved by the pool).
             backend.codex_identity = self.id
         return self
 
@@ -175,7 +191,7 @@ class TeamConfig(Model):
     board_review_interval_seconds: float = Field(default=300, gt=0, le=86400)
     adaptive_coordination: bool = Field(default=False, strict=True)
     # Resolved when a run is created and pinned in its snapshot. An explicit
-    # parallel_agents without seats means that many sessions of the default agent.
+    # parallel_agents without seats means that many sessions of the first pool agent.
     parallel_agents: int | None = Field(default=None, ge=1, le=32, strict=True)
     agent_slots: list[AgentSlot] = Field(default_factory=list, max_length=32)
     supervisor_backend: BackendConfig | None = None
@@ -248,7 +264,7 @@ class FormalizeConfig(TeamConfig):
 
 
 class FindConfig(Model):
-    # Pool id of the single assistant; None uses the default agent.
+    # Pool id of the single assistant; None uses the first pool agent.
     agent: str | None = Field(default=None, pattern=IDENTIFIER)
     # Independently fetch quoted sources before a status claim counts as supported.
     fetch_sources: bool = True
@@ -262,6 +278,7 @@ class FindConfig(Model):
 
 
 class OrganizeConfig(Model):
+    # Pool id of the single assistant; None uses the first pool agent.
     agent: str | None = Field(default=None, pattern=IDENTIFIER)
 
 
@@ -450,9 +467,11 @@ def migrate_legacy(value):
 
 
 class Config(Model):
-    # The built-in ``default`` agent.
+    # Not a pool agent: the settings a new agent starts from (`matharcs agents add`, the Agent
+    # pool page) and, inside a saved run configuration, the pinned route.
     backend: BackendConfig = Field(default_factory=BackendConfig)
-    # Additional pool agents. The browser's Agent pool page stores more in .matharcs/agents.json.
+    # Pool agents, read-only in the browser. They do not inherit `backend`. The Agent pool page
+    # and `matharcs agents` keep more in .matharcs/agents.json, listed after these.
     agents: list[Agent] = Field(default_factory=list, max_length=64)
     model_providers: dict[str, ModelProvider] = Field(default_factory=dict, max_length=30)
     solve: TeamConfig = Field(default_factory=TeamConfig)
@@ -537,8 +556,8 @@ class Config(Model):
         ids = [agent.id for agent in self.agents]
         if len(set(ids)) != len(ids):
             raise ValueError("Pool agent IDs must be unique")
-        if DEFAULT_AGENT in ids:
-            raise ValueError("The default agent is configured by the top-level backend section")
+        if ORIGINAL_LOGIN in ids:
+            raise ValueError(ORIGINAL_LOGIN_RESERVED)
         return self
 
     def team(self, workflow) -> TeamConfig:
@@ -551,7 +570,7 @@ def adopt_inline_seats(data: dict) -> dict:
 
     The team then selects them by id, so the CLI and the browser list and seat the same
     agents. Logins do not move: a seat keeps its own namespace, and a supervisor that
-    named none keeps the workspace login.
+    named none keeps the workspace's original login (.matharcs/codex-home).
     """
     pool = data.get("agents")
     if pool is not None and not isinstance(pool, list):
@@ -578,6 +597,8 @@ def adopt_inline_seats(data: dict) -> dict:
             continue  # Nothing inline, or a shape only validation can explain.
         team = result[name] = dict(team)
         if inline:
+            if any(slot["id"] == ORIGINAL_LOGIN for slot in slots):
+                raise ValueError(INLINE_DEFAULT_SEAT)
             for slot in slots:
                 adopt({key: value for key, value in slot.items() if key != "agent"})
             count = team.pop("parallel_agents", None)
@@ -591,7 +612,7 @@ def adopt_inline_seats(data: dict) -> dict:
             codex = entry.get("mode") in {"codex", "work"} or (
                 entry.get("mode") is None and entry.get("provider") in {None, "codex"})
             if codex and entry.get("codex_identity") is None:
-                entry["codex_identity"] = DEFAULT_AGENT
+                entry["codex_identity"] = ORIGINAL_LOGIN
             adopt({"id": identifier, "backend": entry})
             team.pop("supervisor_backend")
             if team.get("supervisor") is None:

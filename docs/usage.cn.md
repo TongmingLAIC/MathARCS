@@ -17,6 +17,8 @@ pip install -e ".[dev,research]"
 | 形式化 | Lean 4（`lean`、`leanchecker`）、`bwrap`（bubblewrap）和 `prlimit`；多数数学内容还需要预编译的 Mathlib——[详见](workflows.cn.md#formalize-形式化) |
 | PDF 论文稿 | `pip install -e ".[reports]"` 并执行 `playwright install chromium` |
 
+新工作区里还没有智能体：先添加一个并登录，可以在**智能体池**页面操作，也可以用 `matharcs agents add <id>`
+和 `matharcs agents login <id>`（见[智能体](agents.cn.md)）。
 `matharcs doctor` 会报告本机的就绪情况：池中每个智能体，以及 Lean 检验环境。
 `matharcs agents test` 再向每个智能体的服务商发一次最小请求，确认它确实可用。
 
@@ -26,12 +28,22 @@ pip install -e ".[dev,research]"
 matharcs serve            # 打印访问地址；--open 自动打开，--port 指定端口
 ```
 
-工作区就是运行命令时所在的目录（或用 `--root DIR` 指定，写在 `serve` 之前）。界面分四部分：
+工作区就是运行命令时所在的目录（或用 `--root DIR` 指定，写在 `serve` 之前）。页面打开时是**概览**，
+另外四部分分在“研究”与“资源”两组：
 
+- **概览**——页首提供“新建任务”（池中还没有智能体时为“添加智能体”）。
+  几项统计：“运行中”与“待处理”（出错、中断、暂停或额度受限）的运行，点击即在运行记录中按同一条件筛选；
+  按证据等级统计的结果；智能体池。下面是研究流程（各阶段的运行数与最多能确立的证据）、最近运行和下一步：
+  主管已采纳、但还没有据以开始形式化任务的证明，以及每个已通过内核检验、等你阅读 Lean 陈述的形式化。
+  概览自己不读取登录状态或额度，只显示智能体池页面已读到的。
 - **新建任务**——选择流程中的一个阶段，填写输入，安排智能体，启动。
+  表单旁的任务概要列出席位（按启动后的编号）和这个阶段最多能确立的证据。
 - **运行记录**——每次运行都是一条实验记录：证据阶梯、团队与证明板、结果、实时活动、完整记录。
+  列表可按状态筛选（全部、运行中、待处理、已结束），也可按标题或编号搜索。
   在已结束的运行上点击“形式化这个结果”或“整理成文”即可启动下一阶段。
-- **智能体池**——添加智能体并登录。见[智能体](agents.cn.md)。
+- **智能体池**——添加智能体并登录；页首的概况按类型统计智能体、已登录的 ChatGPT 登录数，
+  以及点击“查看额度”后额度已用完的登录数。已登录只说明凭据保存在本工作区，服务商是否接受，以“测试连接”为准。
+  见[智能体](agents.cn.md)。
 - **问题库**——你输入的、导入的或从找题结果中选出的问题。
 
 任务在独立的后台进程中运行，关闭页面或关闭服务都不会中止它们。
@@ -42,7 +54,9 @@ matharcs serve            # 打印访问地址；--open 自动打开，--port �
 | `matharcs serve --stop` | 关闭界面服务（全部端口，或用 `--port` 指定一个）；研究进程继续运行 |
 | `matharcs serve --wsl-direct` | 允许 WSL 的 Windows 宿主直接访问；默认只接受本机回环地址 |
 
-`--status` 和 `--stop` 要使用与启动时相同的 `--root` / `--config`。
+`--status` 和 `--stop` 要使用与启动时相同的 `--root` / `--config`。更新 MathARCS 后请先运行一次
+`matharcs serve --stop`：旧版本启动的服务仍会提供更新后的页面，页面会提示这一点，且不向它提交任何修改。
+`--status` 会列出这样的服务，`--stop` 也会关闭它。
 
 ## 命令
 
@@ -52,12 +66,12 @@ matharcs serve            # 打印访问地址；--open 自动打开，--port �
 
 ```bash
 matharcs solve --prompt "证明对任意 n ≥ 1 ……"
-matharcs solve --problem odd-sum --agents default,default,codex-b --supervisor api --budget-time 3h
+matharcs solve --problem odd-sum --agents codex-a,codex-a,codex-b --supervisor api --budget-time 3h
 matharcs solve --from-find run-xxxxxxxxxxxx --problem <候选清单中的 id>
 ```
 
 `--agents` 用池中的 id 列出各个席位；重复同一个 id 表示同一智能体开多个会话。
-不写则使用 `config.yaml` 中的 `solve.agents`（未配置时为一个 `default` 席位）。
+不写则使用 `config.yaml` 中的 `solve.agents`（未配置时为池中第一个智能体的一个席位）。
 `--message` 给团队一个方向（优先尝试的方法、需要强调的方面），不会改动问题陈述本身。
 其它选项：`--max-calls`、`--max-groups`、`--full-budget`，以及 `--model`、`--reasoning-effort`
 （仅对本次运行、对所有选中的智能体生效）。
@@ -71,15 +85,17 @@ matharcs formalize --problem odd-sum --proof examples/odd_sum.proof.md
 matharcs formalize --problem add-zero                      # 只有命题：证明也由团队寻找
 ```
 
-团队选项与 solve 相同。席位必须是 Codex 智能体；主管可以是任意智能体。
+团队选项与 solve 相同；不写 `--agents` 时使用 `formalize.agents`（未配置时为池中第一个 Codex 智能体的
+一个席位）。席位必须是 Codex 智能体；主管可以是任意智能体。
 
 ### 先求解再形式化
 
 ```bash
-matharcs run --prompt "……" --agents default,default --budget-time 2h
+matharcs run --prompt "……" --agents codex-a,codex-a --budget-time 2h
 ```
 
-先运行求解；只有主管采纳了完整证明时才继续形式化。时间预算对两个阶段分别生效。
+先运行求解；只有主管采纳了完整证明时才继续形式化。时间预算对两个阶段分别生效。求解开始前，会先确认
+形式化能够启动：它的席位（`--formalize-agents`，不写则与 formalize 相同）和 Lean 检验。
 
 ### find 与 organize——各用一个助手
 
@@ -88,14 +104,14 @@ matharcs find --query "组合数学中可形式化的公开猜想" --count 5
 matharcs organize --from-run run-xxxxxxxxxxxx --language zh --instructions "面向组合数学读者"
 ```
 
-`--agent ID` 从池中指定助手。找题以候选清单结束，不会自动开始求解。成文接受求解或形式化任务，
-并且始终同时生成中文和英文两份稿件。
+`--agent ID` 从池中指定助手（不写时用 `find.agent` / `organize.agent`，未配置时用池中第一个智能体）。
+找题以候选清单结束，不会自动开始求解。成文接受求解或形式化任务，并且始终同时生成中文和英文两份稿件。
 
 ### 其它命令
 
 | 命令 | 用途 |
 | --- | --- |
-| `matharcs agents [list\|add\|remove\|login\|test]` | 管理智能体池；`test` 向每个服务商发一次最小请求——见[智能体](agents.cn.md) |
+| `matharcs agents [list\|add\|remove\|login\|test\|usage]` | 管理智能体池；`test` 向每个服务商发一次最小请求；`usage` 查询每个 ChatGPT 登录的剩余额度和重置时间——见[智能体](agents.cn.md) |
 | `matharcs add --statement/--file/--url` | 保存一个问题；`--formal-target` 指定必须证明的 Lean 命题 |
 | `matharcs problems` | 列出已保存的问题 |
 | `matharcs status [RUN] [--json]` | 列出全部运行，或查看其中一个 |

@@ -184,16 +184,16 @@ def test_one_continuation_limit_prevents_unreviewed_spin(store):
     _, run = setup(store, CampaignBackend(), parallel=2)
     team = run.native.solve_team
     team.groups = [SolveGroup(id="research", agents=2, objective="Any useful approach")]
-    # The second seat of the default agent; a conversation never leaves its pinned seat.
-    assert [slot["id"] for slot in run.config["solve"]["agent_slots"]] == ["default", "default-2"]
-    team.workers["slot-default-2"] = SolveWorker(id="slot-default-2", group="research", mode="peer",
-                                                  objective="Suggestion", state="completed",
-                                                  slot_id="default-2")
+    # The second seat of the pool agent; a conversation never leaves its pinned seat.
+    assert [slot["id"] for slot in run.config["solve"]["agent_slots"]] == ["agent", "agent-2"]
+    team.workers["slot-agent-2"] = SolveWorker(id="slot-agent-2", group="research", mode="peer",
+                                                objective="Suggestion", state="completed",
+                                                slot_id="agent-2")
     team.campaign.decisions = [{"summary": "Initial capacity plan"}]
-    signal = {"task_id": "first", "worker_id": "slot-default-2", "status": "partial"}
+    signal = {"task_id": "first", "worker_id": "slot-agent-2", "status": "partial"}
     team.campaign.signals = [signal]
     queue_continuations(run, Config.model_validate(run.config))
-    assert team.campaign.dispatch == ["slot-default-2"]
+    assert team.campaign.dispatch == ["slot-agent-2"]
     team.campaign.dispatch = []
     team.campaign.signals.append({**signal, "task_id": "second"})
     queue_continuations(run, Config.model_validate(run.config))
@@ -240,12 +240,12 @@ def test_five_scripted_agents_share_results_and_decline_invitations(store):
         if author == "primary":
             bridge.execute("solve_board_publish", {"message_json": json.dumps({
                 "id": "base", "kind": "result", "title": "Defining equation", "body": "Exact local lemma", "theorem": theorem()})})
-            send("invite", "channel_open", summary="Compare boundary checks", invitees=[f"slot-default-{i}" for i in range(2, 6)])
+            send("invite", "channel_open", summary="Compare boundary checks", invitees=[f"slot-agent-{i}" for i in range(2, 6)])
             ready.set()
         else:
             assert ready.wait(8)
             assert bridge.execute("solve_board_inbox", {})["invitations"]
-            if author == "slot-default-5":
+            if author == "slot-agent-5":
                 send("decline", "channel_decline", channel="primary:invite", summary="Independent check first")
             else:
                 send("join", "channel_join", channel="primary:invite")
@@ -263,10 +263,10 @@ def test_five_scripted_agents_share_results_and_decline_invitations(store):
     assert run.state == State.COMPLETED, run.last_error
     board = SolveBoard(store, run.id)
     channel = events.channels(events.rows(board))[0]
-    assert len(channel["members"]) == 4 and channel["responses"]["slot-default-5"] == "declined"
+    assert len(channel["members"]) == 4 and channel["responses"]["slot-agent-5"] == "declined"
     assert len([m for m in board.messages() if "primary:base" in m["depends_on"]]) == 3
     assert backend.research_turns == 5
-    assert set(run.native.solve_team.workers) == {"primary", *(f"slot-default-{i}" for i in range(2, 6))}
+    assert set(run.native.solve_team.workers) == {"primary", *(f"slot-agent-{i}" for i in range(2, 6))}
     # Every returned claim was reviewed before closing; none is more than a team opinion.
     assert len(run.native.solve_team.campaign.candidate_reviews) == len(run.candidates) == 5
     assert {c.level for c in run.candidates} == {Level.TEAM_ACCEPTED}

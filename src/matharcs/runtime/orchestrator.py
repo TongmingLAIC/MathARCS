@@ -96,14 +96,8 @@ class Orchestrator:
             raise ValueError("A Find dossier is only attached to the Solve task chosen from it")
         if formal is not None and workflow != Workflow.FORMALIZE:
             raise ValueError("A source proof belongs only to a Formalize task")
-        # Pin every agent route now. Later pool edits never move a saved conversation.
-        config = assign(
-            Config.model_validate(config.model_dump(mode="json")), workflow,
-            AgentPool.load(self.store.root, config), agents=agents, supervisor=supervisor,
-            agent=agent, model=model, reasoning_effort=reasoning_effort,
-        )
-        if workflow == Workflow.FORMALIZE:
-            self._formalize_preflight(config)
+        config = self.pin(config, workflow, agents=agents, supervisor=supervisor, agent=agent,
+                          model=model, reasoning_effort=reasoning_effort)
         run = Run(
             id=uid("run"),
             mode=config.backend.mode,
@@ -142,6 +136,16 @@ class Orchestrator:
         atomic_write(root / "config.yaml", yaml.safe_dump(run.config))
         report(self.store, run)
         return run
+
+    def pin(self, config: Config, workflow: Workflow, **selection) -> Config:
+        """A new task's configuration with every agent route pinned, and for Formalize its
+        seats and the Lean check verified. Later pool edits never move a saved conversation."""
+        workflow = Workflow(workflow)
+        pinned = assign(Config.model_validate(config.model_dump(mode="json")), workflow,
+                        AgentPool.load(self.store.root, config), **selection)
+        if workflow == Workflow.FORMALIZE:
+            self._formalize_preflight(pinned)
+        return pinned
 
     def _formalize_preflight(self, config: Config):
         team = config.formalize

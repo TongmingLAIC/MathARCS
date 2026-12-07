@@ -34,9 +34,13 @@ def test_duplicate_serve_reports_existing_workspace_and_port(tmp_path, monkeypat
         assert client.get("/api/bootstrap").status_code == 200
 
 
-@pytest.mark.parametrize("different", ["workspace", "config", "access"])
-def test_busy_port_cannot_reuse_incompatible_server(tmp_path, different, capsys):
+@pytest.mark.parametrize("different", ["workspace", "config", "access", "protocol"])
+def test_busy_port_cannot_reuse_incompatible_server(tmp_path, monkeypatch, different, capsys):
     original = WebService(tmp_path / "original")
+    if different == "protocol":
+        # A server the previous version left running: its browser API could not read usage.
+        assert startup.INSTANCE_PROTOCOL == 4
+        monkeypatch.setattr("matharcs.web.server.INSTANCE_PROTOCOL", 3)
     with serving(original) as (_, existing):
         root = tmp_path / "another" if different == "workspace" else original.store.root
         config = root / "different.yaml" if different == "config" else None
@@ -46,7 +50,11 @@ def test_busy_port_cannot_reuse_incompatible_server(tmp_path, different, capsys)
             assert new is not None
             assert port > existing.server_port
             assert new.service.store.root == root
-            assert "is in use; trying the next port" in capsys.readouterr().out
+            output = capsys.readouterr().out
+            assert "is in use; trying the next port" in output
+            # This workspace's server from another version: the message says how to close it.
+            assert ("another version of MathARCS; close it with matharcs serve --stop" in output) == (
+                different == "protocol")
         finally:
             new.server_close()
 

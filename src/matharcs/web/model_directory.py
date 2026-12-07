@@ -6,8 +6,9 @@ from matharcs.web.account import AccountError, AccountRPC
 
 
 def codex_models(command, root, excluded_env=(), *, rpc_factory=AccountRPC):
-    """Use an isolated, short-lived RPC client; never start an inference or login."""
-    options = {"root": root}
+    """Use an isolated, short-lived RPC client in the login-free catalog home
+    (.matharcs/codex-catalog), never an agent's login; never start an inference or login."""
+    options = {"root": root, "catalog": True}
     if excluded_env:
         options["excluded_env"] = excluded_env
     rpc = rpc_factory(command, **options)

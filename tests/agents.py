@@ -4,7 +4,24 @@ import json
 import re
 import threading
 
+from matharcs.config import Agent, Config
 from matharcs.providers.base import BackendResult, BackendStatus
+
+# The pool agent of a test configuration; seats are agent, agent-2, ... and workers slot-agent-N.
+AGENT = "agent"
+
+
+def pooled(config: Config, *ids: str) -> Config:
+    """Seat a test configuration's own route in its pool.
+
+    Each id (default: one, AGENT) becomes an ordinary config.yaml agent on a deep copy of
+    ``config.backend``; the copy keeps the validator from writing the id into the template.
+    Replaces ``config.agents`` and returns the config. Copies do not follow later route edits:
+    call it again after changing ``config.backend``. Never use it on a run's pinned config.
+    """
+    config.agents = [Agent(id=identifier, backend=config.backend.model_copy(deep=True))
+                     for identifier in ids or (AGENT,)]
+    return config
 
 STATEMENT = "For every natural n, n + 0 = n."
 LEAN = "theorem add_zero' (n : Nat) : n + 0 = n := by\n  rfl\n"

@@ -4,8 +4,8 @@ A bounded experiment on real agents: it uses the workspace's configured logins a
 allowance. Each team is one Solve run with identical budgets, so the seats are the only
 variable. The table reports observations (outcome, calls, tokens, time); it is not a score.
 
-    python scripts/compare_teams.py --prompt "Prove ..." --team default --team default,default
-    python scripts/compare_teams.py --problem odd-sum --team default --team default,api --minutes 30
+    python scripts/compare_teams.py --prompt "Prove ..." --team codex-a --team codex-a,codex-a
+    python scripts/compare_teams.py --problem odd-sum --team codex-a --team codex-a,api --minutes 30
 """
 
 from __future__ import annotations

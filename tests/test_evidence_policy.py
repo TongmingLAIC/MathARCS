@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from agents import pooled
 
 from matharcs.config import Config
 from matharcs.find.literature import collect_sources, snapshot
@@ -59,8 +60,11 @@ def comparison(citation):
 
 
 def find_run(store, config=None):
-    """Sources are retrieved for the shortlist of a Find task."""
-    return Orchestrator(store).create(config or Config(), workflow=Workflow.FIND)
+    """Sources are retrieved for the shortlist of a Find task.
+
+    The pool agent is seated after the caller's edits, so the route the task pins carries them.
+    """
+    return Orchestrator(store).create(pooled(config or Config()), workflow=Workflow.FIND)
 
 
 def test_one_checked_primary_source_can_support_a_limited_open_assessment():
@@ -299,7 +303,7 @@ def test_pdf_extraction_failure_keeps_the_source_hash_and_diagnostic_path(tmp_pa
 
 def test_scope_is_immutable_and_new_evidence_is_saved_in_projection(store):
     engine = Orchestrator(store)
-    run = engine.create(Config(), problem(), workflow=Workflow.SOLVE)
+    run = engine.create(pooled(Config()), problem(), workflow=Workflow.SOLVE)
     saved = engine.candidates.add(run, CandidateInput(claim="Claim", proof="Proof", scope="PARTIAL"))
     path = engine.candidates.path(run, saved)
     original = path.read_text()

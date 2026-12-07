@@ -1,6 +1,7 @@
 """Browser selection of optional coordination tuning; fake accounts, no model calls."""
 
 import pytest
+from agents import AGENT
 from test_web import SIGNED_IN, serving, solved_run
 from test_web import web as web
 
@@ -17,7 +18,7 @@ def test_start_saves_task_toggle_without_editing_global_configuration(web, monke
     monkeypatch.setattr(web.jobs, "launch", lambda *a, **kw: launches.append((a, kw)))
     with serving(web, account_status=SIGNED_IN) as (client, server):
         response = client.post("/api/runs", json={"workflow": workflow, "statement": "For all n, n+0=n",
-            "team": {"agents": ["default", "default"]},
+            "team": {"agents": [AGENT, AGENT]},
             "options": {"adaptive_coordination": flag}},
             headers={"X-MathARCS-Token": server.csrf_token})
         assert response.status_code == 202, response.text

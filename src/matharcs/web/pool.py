@@ -5,20 +5,22 @@ from __future__ import annotations
 import subprocess
 import threading
 
-from matharcs.config import DEFAULT_AGENT, BackendConfig, load_config
+from matharcs.config import BackendConfig
 from matharcs.models import Workflow
 from matharcs.providers.chat import ChatBackend
 from matharcs.providers.codex import NativeWorkBackend
 from matharcs.providers.credentials import known_credential_env_names
 from matharcs.providers.pool import (
+    FORMER_BUILTIN,
     AgentPool,
     AgentRoster,
     AgentRosterStore,
-    DefaultAgent,
-    apply_default,
+    edit_roster,
     ensure_billing_allowed,
-    resolve_backend,
+    legacy_default_view,
+    original_login,
     task_backends,
+    template_settings,
 )
 from matharcs.providers.probe import probe
 from matharcs.web.account import CodexAccount
@@ -53,11 +55,14 @@ class AgentConnections:
     def public(self):
         config = self.service.config()
         pool = self.pool(config)
+        root = self.service.store.root
         return {
             "agents": pool.public(),
-            # config.yaml's agent, taken out of the pool on the page; it can be put back.
-            "default_removed": pool.removed_default,
-            "model_defaults": BackendConfig().model_dump(include={"model", "reasoning_effort"}),
+            # What a new agent starts from (config.yaml's backend), without connection details.
+            "template": template_settings(config),
+            # The workspace's original login (.matharcs/codex-home) holds a credential to adopt.
+            "original_login": original_login(root),
+            "legacy_default": legacy_default_view(self.store.legacy_default()),
             "providers": [{"id": name, "label": provider.label} for name, provider in config.model_providers.items()],
         }
 
@@ -65,38 +70,32 @@ class AgentConnections:
         config = config or self.service.config()
         return tuple(sorted(known_credential_env_names(self.service.store.root, config)))
 
-    def save(self, roster: AgentRoster):
-        """Replace the workspace-managed entries. config.yaml entries are never shadowed."""
+    def save(self, document):
+        """Replace the workspace-managed entries with the page's list (see edit_roster).
+        config.yaml entries are never shadowed."""
+        posted = AgentRoster.model_validate(document)
         config = self.service.config()
-        declared = set(AgentPool(config).ids())
-        clash = sorted(agent.id for agent in roster.agents if agent.id in declared)
+        clash = sorted(agent.id for agent in posted.agents if agent.id in AgentPool(config))
         if clash:
             raise ValueError(f"Already defined in config.yaml: {', '.join(clash)}")
         # Fail before writing if a named provider is missing or capabilities conflict.
         with self.lock:
-            resolved = AgentRoster(agents=[
-                agent.model_copy(update={"backend": resolve_backend(config, agent.backend)})
-                for agent in roster.agents
-            ], default=self.store.load().default)
-            self.store.save(resolved)
+            self.store.save(edit_roster(config, self.store.load(), document))
             self._close_stale(self.pool(config))
-        return self.public()
-
-    def save_default(self, edits: DefaultAgent | None):
-        """Change the default agent's route in the browser, or (None) return to config.yaml."""
-        # Checked against config.yaml itself, not against the edits being replaced.
-        apply_default(load_config(self.service.store.root, self.service.config_path), edits)
-        with self.lock:
-            current = self.store.load()
-            self.store.save(AgentRoster(agents=current.agents, default=edits))
-            self._close_stale(self.pool())
         return self.public()
 
     def _key(self, backend: BackendConfig):
         return (backend.codex_identity, backend.codex_command)
 
     def _close_stale(self, pool: AgentPool):
-        current = {self._key(pool.get(i).backend) for i in pool.ids() if subscription(pool.get(i).backend)}
+        current = set()
+        for identifier in pool.ids():
+            try:
+                backend = pool.get(identifier).backend
+            except ValueError:
+                continue  # An agent the pool refuses to resolve keeps no account client.
+            if subscription(backend):
+                current.add(self._key(backend))
         for key in list(self.accounts):
             if key not in current:
                 self.accounts.pop(key).close()
@@ -128,6 +127,15 @@ class AgentConnections:
         config = self.service.config()
         return self.probe(self.pool(config).get(identifier).backend, self.service.store.root, config)
 
+    def usage(self, identifier: str) -> dict:
+        """Ask OpenAI once, through this agent's own login, how much Codex usage it has left.
+        No model request is made and no quota is spent."""
+        config = self.service.config()
+        backend = self.pool(config).get(identifier).backend
+        if not subscription(backend):
+            raise ValueError("Only a Codex agent signed in with ChatGPT has a usage limit to read")
+        return self.operate(backend, "usage", config=config)
+
     def operate(self, backend: BackendConfig, action="status", *, config=None):
         """Only a pending device login needs a persistent app-server connection."""
         account = self.account(backend, config)
@@ -158,6 +166,15 @@ class AgentConnections:
         if not status.get("available"):
             return status.get("error") or "the Codex CLI is unavailable"
         if not status.get("authenticated") or (status.get("account") or {}).get("type") not in CHATGPT:
+            if backend.codex_identity is None:
+                return ("sign in with ChatGPT: this task uses the workspace's original login "
+                        "(.matharcs/codex-home); add an agent with codex_identity: default (`matharcs "
+                        "agents add <id> --account default`) if none uses it, and sign that agent in")
+            if backend.codex_identity == FORMER_BUILTIN:
+                # Pinned by an earlier version under that literal name, which now names another login.
+                return ("this task uses the login in .matharcs/codex-accounts/default, which is not "
+                        "signed in with ChatGPT and which no pool agent can sign in again; start a new "
+                        "task with a signed-in agent")
             return "sign in with ChatGPT on the Agent pool page"
         return None
 
@@ -171,7 +188,7 @@ class AgentConnections:
             routes.append(("Supervisor", team.supervisor_backend))
         if not routes:
             chosen = None if workflow.team else getattr(config, workflow.value).agent
-            routes = [(chosen or DEFAULT_AGENT, config.backend)]
+            routes = [(chosen or FORMER_BUILTIN, config.backend)]
         seen = {}
         for name, backend in routes:
             key = backend.model_dump_json()

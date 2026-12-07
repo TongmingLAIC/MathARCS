@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 import yaml
-from agents import FAILING, LEAN, STATEMENT, TeamBackend
+from agents import AGENT, FAILING, LEAN, STATEMENT, TeamBackend, pooled
 from fake_app_server import PREAMBLE
 from typer.testing import CliRunner
 
@@ -206,7 +206,8 @@ def web(tmp_path, monkeypatch):
     # the controller finds no checker, so drafts stay unchecked and are labelled as such.
     config.formalize.lean.required = False
     config.formalize.lean.command = "lean-absent-in-web-tests"
-    write_config(tmp_path, config)
+    # The workspace's pool: one config.yaml agent, `agent`, on this route and its own login.
+    write_config(tmp_path, pooled(config))
     service = WebService(tmp_path)
     yield service
     # Never leave a slow fixture process behind, including after a failed assertion.
@@ -272,8 +273,10 @@ def test_bootstrap_describes_workspace_defaults_pool_and_lean_without_connection
         assert response.status_code == 200
         data = response.json()
         assert set(data) == {"version", "defaults", "pool", "lean", "config_error", "runs",
-                             "problems", "legacy_runs", "csrf_token"}
+                             "problems", "legacy_runs", "csrf_token", "protocol"}
         assert data["csrf_token"] == server.csrf_token and data["config_error"] is None
+        # The page sends no change to a server whose browser API is not its own.
+        assert data["protocol"] == 4
         defaults = data["defaults"]
         assert defaults["budget_minutes"] == 1 and defaults["max_iterations"] == 10
         assert defaults["full_budget"] is False and defaults["allow_api_billing"] is True
@@ -281,8 +284,10 @@ def test_bootstrap_describes_workspace_defaults_pool_and_lean_without_connection
         assert defaults["solve"]["agents"] == defaults["formalize"]["agents"] == []
         assert defaults["solve"]["supervisor"] is None
         assert defaults["find"] == defaults["organize"] == {"agent": None}
+        # Every agent is a peer from config.yaml or agents.json; there is no built-in one.
         assert [(agent["id"], agent["source"], agent["kind"], agent["model"], agent["editable"])
-                for agent in data["pool"]] == [("default", "builtin", "codex", "configured-model", False)]
+                for agent in data["pool"]] == [(AGENT, "config", "codex", "configured-model", False)]
+        assert "model_defaults" not in defaults  # A new agent starts from GET /api/agents' template.
         assert data["version"] == __version__
         # This workspace names a checker that is not installed; the page is told so up front.
         assert data["lean"]["available"] is False and "lean" in data["lean"]["missing"]
@@ -294,7 +299,8 @@ def test_bootstrap_describes_workspace_defaults_pool_and_lean_without_connection
         assert "test-secret-never-sent-to-browser" not in response.text
         assert "codex_command" not in response.text and str(web.store.root) not in response.text
         instance = client.get("/api/instance").json()
-        assert instance["application"] == "MathARCS" and instance["protocol"] == 2
+        # The browser API changed with the usage route: `serve` never reuses an older server.
+        assert instance["application"] == "MathARCS" and instance["protocol"] == 4
         # A configuration this version refuses is explained; saved tasks stay readable.
         (web.store.root / "config.yaml").write_text("backend:\n  mode: manual\n")
         broken = client.get("/api/bootstrap").json()
@@ -390,7 +396,7 @@ def test_http_find_solve_formalize_use_shared_checkpoints_and_separate_sessions(
         # Solve ends at a team review: an informal proof is never kernel-checked by Solve.
         proof = solved["candidates"][0]
         assert proof["level"] == "TEAM_ACCEPTED" and proof["formal"] is None
-        assert proof["author"]["seat"] == "default" and proof["author"]["group"]  # who submitted it
+        assert proof["author"]["seat"] == AGENT and proof["author"]["group"]  # who submitted it
         assert solved["outcome"]["accepted"] is True
         assert solved["outcome"]["ladder"][-1] == {"step": "kernel_checked", "reached": False}
         assert solved["can_formalize"] is True and solved["can_organize"] is True
@@ -436,7 +442,8 @@ def test_http_find_solve_formalize_use_shared_checkpoints_and_separate_sessions(
         source = client.get(f"/api/runs/{formal['id']}/formal-source",
                             params={"candidate": draft["id"], "path": "formal/Main.lean"})
         assert source.status_code == 200 and source.text == LEAN
-        isolated_home = web.store.root / ".matharcs" / "codex-home"
+        # The pool agent signs in from its own login namespace in the workspace.
+        isolated_home = web.store.root / ".matharcs" / "codex-accounts" / AGENT
         calls = [json.loads(line) for line in env_log.read_text().splitlines()]
         turns = found["iteration"] + solved["iteration"] + formal["iteration"]
         assert (found["iteration"], solved["iteration"], formal["iteration"]) == (1, 3, 3)
@@ -622,7 +629,7 @@ def test_http_formalize_freezes_the_accepted_or_the_requested_candidate(web, mon
     assert [args[1] for args in launched] == ["drive", "drive"] and len(launched) == 2
     formalizations = [run for run in runs if run.workflow == Workflow.FORMALIZE]
     assert all(run.candidates == [] and run.problem == source.problem for run in formalizations)
-    assert all(run.config["formalize"]["agent_slots"][0]["agent"] == "default" for run in formalizations)
+    assert all(run.config["formalize"]["agent_slots"][0]["agent"] == AGENT for run in formalizations)
     assert json_text(web.store.load(source.id)) == saved
 
 
@@ -705,7 +712,8 @@ def test_http_formalize_needs_a_checker_and_local_codex_seats(web, monkeypatch):
     source, _, accepted, _ = source_with_candidates(web)
     config = web.config()
     config.formalize.lean.required = True
-    document = {**config.model_dump(mode="json"), "agents": [chat_agent()]}
+    document = config.model_dump(mode="json")
+    document["agents"].append(chat_agent())  # The pool: the Codex agent, then the API agent.
     write_config(web.store.root, Config.model_validate(document))
     launched = []
     monkeypatch.setattr(web.jobs, "launch", lambda *args, **kwargs: launched.append(args))
@@ -726,16 +734,16 @@ def test_http_formalize_needs_a_checker_and_local_codex_seats(web, monkeypatch):
         document["formalize"]["lean"]["required"] = False
         write_config(web.store.root, Config.model_validate(document))
         # A formalizer writes and compiles files locally, so a hosted API agent cannot take a seat...
-        hosted = client.post("/api/runs", json={**body, "team": {"agents": ["default", "api"]}})
+        hosted = client.post("/api/runs", json={**body, "team": {"agents": [AGENT, "api"]}})
         assert hosted.status_code == 400 and "must be Codex agents" in hosted.json()["error"]
         assert len(web.store.list_runs()) == 1 and launched == []
         # ...but it can review the team's work as the dedicated supervisor.
         supervised = client.post("/api/runs", json={
-            **body, "team": {"agents": ["default", "default"], "supervisor": "api"}})
+            **body, "team": {"agents": [AGENT, AGENT], "supervisor": "api"}})
         assert supervised.status_code == 202, supervised.text
         team = supervised.json()["settings"]["team"]
         assert [(seat["id"], seat["agent"], seat["mode"]) for seat in team["seats"]] == [
-            ("default", "default", "codex"), ("default-2", "default", "codex")]
+            (AGENT, AGENT, "codex"), (f"{AGENT}-2", AGENT, "codex")]
         assert team["supervisor"] == "api" and team["supervisor_route"]["mode"] == "chat"
         unchecked = supervised.json()["settings"]["lean"]
         assert unchecked["required"] is False and "library_paths" not in unchecked
@@ -813,7 +821,7 @@ SOURCE, CANDIDATE = "run-000000000001", "candidate-000000000001"
 
 @pytest.mark.parametrize("payload", [
     {"workflow": "solve", "statement": "A"},
-    {"workflow": "solve", "problem_id": "saved", "team": {"agents": ["default", "default"]}},
+    {"workflow": "solve", "problem_id": "saved", "team": {"agents": [AGENT, AGENT]}},
     {"workflow": "solve", "statement": "A", "team": {"agents": ["a", "b"], "supervisor": "c"},
      "model": "m", "reasoning_effort": "high", "instructions": "Prefer induction",
      "options": {"budget_minutes": 30, "max_iterations": 12, "max_groups": 2, "full_budget": True,
@@ -822,12 +830,12 @@ SOURCE, CANDIDATE = "run-000000000001", "candidate-000000000001"
      "discovery_problem_sha256": "0" * 64},
     {"workflow": "formalize", "from_run": SOURCE},
     {"workflow": "formalize", "from_run": SOURCE, "candidate_id": CANDIDATE,
-     "team": {"agents": ["default"]}},
+     "team": {"agents": [AGENT]}},
     {"workflow": "formalize", "statement": "A", "proof": "By definition."},
     {"workflow": "formalize", "problem_id": "saved"},
     {"workflow": "find"},
     {"workflow": "find", "query": "Number theory", "source": "https://example.org/problems",
-     "count": 50, "agent": "default"},
+     "count": 50, "agent": AGENT},
     {"workflow": "organize", "from_run": SOURCE},
     {"workflow": "organize", "from_run": SOURCE, "language": "en", "agent": "writer",
      "instructions": "For a seminar audience"},
@@ -840,16 +848,16 @@ def test_start_request_accepts_each_workflows_own_inputs(payload):
 
 @pytest.mark.parametrize("payload,reason", [
     # A team workflow selects seats; an assistant selects one agent.
-    ({"workflow": "solve", "statement": "A", "agent": "default"}, "takes a team"),
-    ({"workflow": "formalize", "from_run": SOURCE, "agent": "default"}, "takes a team"),
-    ({"workflow": "find", "team": {"agents": ["default"]}}, "single assistant"),
-    ({"workflow": "organize", "from_run": SOURCE, "team": {"agents": ["default"]}}, "single assistant"),
+    ({"workflow": "solve", "statement": "A", "agent": AGENT}, "takes a team"),
+    ({"workflow": "formalize", "from_run": SOURCE, "agent": AGENT}, "takes a team"),
+    ({"workflow": "find", "team": {"agents": [AGENT]}}, "single assistant"),
+    ({"workflow": "organize", "from_run": SOURCE, "team": {"agents": [AGENT]}}, "single assistant"),
     ({"workflow": "solve", "statement": "A", "team": {"agents": []}}, "agents"),
-    ({"workflow": "solve", "statement": "A", "team": {"agents": ["default"] * 33}}, "agents"),
-    ({"workflow": "solve", "statement": "A", "team": {"agents": ["default"], "supervisor": "Not An Id"}},
+    ({"workflow": "solve", "statement": "A", "team": {"agents": [AGENT] * 33}}, "agents"),
+    ({"workflow": "solve", "statement": "A", "team": {"agents": [AGENT], "supervisor": "Not An Id"}},
      "supervisor"),
-    ({"workflow": "solve", "statement": "A", "team": {"agents": ["default"], "backend": {}}}, "backend"),
-    ({"workflow": "find", "agent": "../default"}, "agent"),
+    ({"workflow": "solve", "statement": "A", "team": {"agents": [AGENT], "backend": {}}}, "backend"),
+    ({"workflow": "find", "agent": "../writer"}, "agent"),
     # Inputs of another workflow are refused instead of being ignored.
     ({"workflow": "solve", "statement": "A", "language": "en"}, "only to organize"),
     ({"workflow": "find", "language": "zh"}, "only to organize"),
@@ -1017,7 +1025,9 @@ def test_run_selection_is_temporary_and_resume_preserves_saved_settings(web, mon
     assert (seat["model"], seat["reasoning_effort"]) == ("override-model", "max")
     assert done["iteration"] == 3 and len(done["candidates"]) == 1
     assert (web.store.root / "config.yaml").read_bytes() == config_before
-    (web.store.root / "config.yaml").write_text("backend:\n  model: changed-default\n")
+    # The pool agent now names another model; the saved task keeps the route it was given.
+    (web.store.root / "config.yaml").write_text(
+        f"agents:\n  - id: {AGENT}\n    backend:\n      model: changed-model\n")
     web.resume(done["id"], ResumeRequest(message="Check another case", max_iterations=6, budget_minutes=2))
     resumed = finished(web, done["id"])
     assert resumed["state"] == "COMPLETED", resumed["last_error"]
@@ -1084,9 +1094,10 @@ def chat_agent(identifier="api", **backend):
 
 def test_browser_uses_selected_chat_agent_without_provider_or_billing_fallback(web, monkeypatch):
     config = web.config()
+    codex = config.model_dump(mode="json")["agents"]  # The workspace's Codex agent, first in the pool.
     write_config(web.store.root, Config.model_validate({
         **config.model_dump(mode="json"),
-        "agents": [chat_agent(chat={"reasoning_mode": "pro"})],
+        "agents": [*codex, chat_agent(chat={"reasoning_mode": "pro"})],
     }))
     launched = []
     monkeypatch.setattr(web.jobs, "launch", lambda run_id, action, **kw: launched.append(run_id))
@@ -1101,18 +1112,24 @@ def test_browser_uses_selected_chat_agent_without_provider_or_billing_fallback(w
         "agent": "api", "mode": "chat", "model": "configured-chat-model", "reasoning_effort": None,
         "reasoning_mode": "pro"}
     assert len(launched) == 1
-    # Without a selection the workspace's default agent is used, never the API agent.
-    default = web.store.load(web.start(StartRequest(workflow="find"))["id"])
-    assert default.mode == "codex" and default.config["find"]["agent"] == "default"
+    # Without a selection the pool's first agent is used: the Codex agent, not the API agent after it.
+    first = web.store.load(web.start(StartRequest(workflow="find"))["id"])
+    assert first.mode == "codex" and first.config["find"]["agent"] == AGENT
     with pytest.raises(ValueError, match="Unknown agent"):
         web.start(StartRequest(workflow="find", agent="unlisted"))
-    # A subscription-only workspace refuses the API agent instead of quietly rerouting the task.
+    # A subscription-only workspace refuses the API agent instead of quietly rerouting the task...
     config.budget.allow_api_billing = False
     write_config(web.store.root, Config.model_validate({
-        **config.model_dump(mode="json"), "agents": [chat_agent()],
+        **config.model_dump(mode="json"), "agents": [*codex, chat_agent()],
     }))
     with pytest.raises(ValueError, match="allow_api_billing"):
         web.start(StartRequest(workflow="find", agent="api"))
+    # ...also when the API agent is first in the pool and taken because the task named none.
+    write_config(web.store.root, Config.model_validate({
+        **config.model_dump(mode="json"), "agents": [chat_agent(), *codex],
+    }))
+    with pytest.raises(ValueError, match="allow_api_billing.* No agent was named, so this task took api"):
+        web.start(StartRequest(workflow="find"))
     assert len(web.store.list_runs()) == len(launched) == 2
 
 
@@ -1138,7 +1155,7 @@ def test_http_auth_preflight_rejects_before_saving_problem_or_run(web, monkeypat
         response = client.post("/api/runs", json=body, headers={"X-MathARCS-Token": server.csrf_token})
     assert response.status_code == 400
     assert message in response.json()["error"]
-    assert response.json()["error"].startswith("Agent default: ")
+    assert response.json()["error"].startswith(f"Agent {AGENT}: ")
     assert web.store.list_runs() == []
     assert web.store.list_problems() == []
     assert launched == []
@@ -1151,8 +1168,9 @@ def test_http_resume_checks_saved_backend_before_launch(web, monkeypatch, workfl
     run = Orchestrator(web.store).create(config, problem, workflow=workflow)
     saved = web.store.load(run.id).model_dump()
     assert saved["mode"] == "codex"
+    # The pool agent now runs on the Responses API; the saved task keeps its pinned Codex route.
     config.backend.mode = "chat"
-    write_config(web.store.root, config)
+    write_config(web.store.root, pooled(config))
     launched = []
     monkeypatch.setattr(web.jobs, "launch", lambda *args, **kwargs: launched.append(args))
     with serving(web, account_status={
@@ -1170,7 +1188,7 @@ def test_http_resume_checks_saved_backend_before_launch(web, monkeypatch, workfl
 def test_http_chat_start_and_resume_do_not_require_codex_account(web, monkeypatch):
     config = web.config()
     config.backend.mode = "chat"
-    write_config(web.store.root, config)
+    write_config(web.store.root, pooled(config))  # The pool's agent is a Responses API agent.
     launched = []
     monkeypatch.setattr(web.jobs, "launch", lambda *args, **kwargs: launched.append((args, kwargs)))
     with serving(web) as (client, server):
@@ -1197,10 +1215,13 @@ def test_http_selected_agent_and_fresh_status_control_preflight(web, monkeypatch
     config = web.config()
     subscription = {"id": "subscription", "backend": {
         "mode": "codex", "model": "configured-model", "codex_command": config.backend.codex_command}}
+    # The pool's first agent, which a task naming none would take, is a ChatGPT login this task
+    # does not select; an API agent follows it.
+    idle = {**subscription, "id": "idle"}
     config.backend.mode = "chat"
-    write_config(web.store.root, Config.model_validate({
-        **config.model_dump(mode="json"), "agents": [subscription],
-    }))
+    document = pooled(config).model_dump(mode="json")
+    document["agents"] = [idle, *document["agents"], subscription]
+    write_config(web.store.root, Config.model_validate(document))
     launched = []
     monkeypatch.setattr(web.jobs, "launch", lambda *args, **kwargs: launched.append(args))
     status = dict(SIGNED_IN)
@@ -1209,12 +1230,12 @@ def test_http_selected_agent_and_fresh_status_control_preflight(web, monkeypatch
         body = {"workflow": "find", "agent": "subscription"}
         first = client.post("/api/runs", json=body, headers=headers)
         assert first.status_code == 202, first.text
-        # The selected agent's own login namespace is checked, not the workspace default.
+        # The selected agent's own login namespace is checked, not the pool's first agent.
         assert [account.profile for account in server.agents.accounts.values()] == ["subscription"]
         status.update(authenticated=False, account=None)
         second = client.post("/api/runs", json=body, headers=headers)
         assert second.status_code == 400
-        # The refusal names the agent whose login is missing, not the workspace default.
+        # The refusal names the agent whose login is missing, not the pool's first agent.
         assert "Agent subscription: sign in with ChatGPT" in second.json()["error"]
     assert len(web.store.list_runs()) == len(launched) == 1
     assert web.store.load(first.json()["id"]).mode == "codex"
@@ -1304,11 +1325,13 @@ def test_a_finished_task_says_what_it_needs_to_continue(web, monkeypatch):
 def test_resume_can_adjust_limits_without_replacing_saved_run_settings(web, monkeypatch, limits, workflow):
     config = web.config()
     config.backend.model = "saved-research-model"
+    pooled(config)  # This task's agent uses a model that config.yaml does not name.
     config.formalize.lean.max_object_mb = 128
-    config.team(workflow).agents = ["default", "default"]
+    config.team(workflow).agents = [AGENT, AGENT]
     run = Orchestrator(web.store).create(
         config, Problem(id="saved", title="Saved", statement=STATEMENT), workflow=workflow)
     saved = web.store.load(run.id).config
+    assert saved["backend"]["model"] == "saved-research-model"
     launches = []
     monkeypatch.setattr(web.jobs, "launch", lambda *args, **kwargs: launches.append((args, kwargs)))
     summary = web.resume(run.id, ResumeRequest(message="Retry the check", **limits))
@@ -1336,7 +1359,7 @@ def test_resume_can_adjust_limits_without_replacing_saved_run_settings(web, monk
     # Lean check limits belong to the saved configuration; a browser resume cannot change them.
     {"formal_memory_mb": 16384}, {"formal_timeout_seconds": 1800}, {"lean": {"memory_mb": 16384}},
     # Agents, accounts and models of a saved task never change on resume.
-    {"model": "another-model"}, {"team": {"agents": ["default"]}}, {"agent": "default"},
+    {"model": "another-model"}, {"team": {"agents": [AGENT]}}, {"agent": AGENT},
 ])
 def test_invalid_resume_limits_never_launch_a_worker(web, monkeypatch, limits):
     run = Orchestrator(web.store).create(

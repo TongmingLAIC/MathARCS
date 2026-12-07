@@ -7,6 +7,7 @@ import time
 import httpx
 import pytest
 import yaml
+from agents import AGENT, pooled
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
@@ -183,7 +184,9 @@ def chat_config(monkeypatch):
     config.backend.chat.api_key_env = "MATHARCS_TEST_KEY"
     config.backend.chat.poll_interval_seconds = 0.001
     config.budget.max_iterations = 8
-    return config
+    # The pool's one agent, `agent`, is a Responses API agent on this route. A test that
+    # changes the route seats it again (pooled), as a person edits the agent itself.
+    return pooled(config)
 
 
 @pytest.fixture
@@ -258,7 +261,8 @@ def test_find_and_solve_use_automatic_chat_api(store, chat_config, api, workflow
 def test_openai_responses_default_model_and_effort_reach_request(store, monkeypatch, api):
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-default-test-key")
     monkeypatch.setenv("OPENAI_MODEL", "environment-model-must-not-override-default")
-    config = Config.model_validate({"backend": {"mode": "chat"}})
+    # A config.yaml agent that sets only its kind: the model and effort are the defaults.
+    config = Config.model_validate({"agents": [{"id": AGENT, "backend": {"mode": "chat"}}]})
     requests = api()
     engine = Orchestrator(store)
     run = engine.drive(engine.create(config, problem=problem(), workflow=Workflow.SOLVE).id)
@@ -312,6 +316,7 @@ def test_chat_reasoning_controls_are_independent(store, chat_config, api, effort
     chat_config.backend.model = "gpt-6-astra"
     chat_config.backend.reasoning_effort = effort
     chat_config.backend.chat.reasoning_mode = mode
+    pooled(chat_config)
     observed = {"effort": effort or "medium", "mode": mode or "standard"}
 
     def serve(request):
@@ -342,6 +347,7 @@ def test_chat_reasoning_controls_are_independent(store, chat_config, api, effort
 
 def test_requested_pro_does_not_fabricate_observed_mode(store, chat_config, api):
     chat_config.backend.chat.reasoning_mode = "pro"
+    pooled(chat_config)
     api()  # This fixture does not report effective reasoning settings.
     engine = Orchestrator(store)
     run = engine.drive(engine.create(chat_config, problem(), workflow=Workflow.SOLVE).id)
@@ -693,14 +699,18 @@ def test_cli_find_and_solve_use_chat_api(tmp_path, chat_config, api):
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(chat_config.model_dump(mode="json")))
     cli = CliRunner()
     prefix = ["--root", str(tmp_path)]
+    # Neither command names an agent: each takes the pool's first, and says which.
+    announced = f"No agent named; using {AGENT} (Responses API), the first in the pool."
     result = cli.invoke(app, prefix + ["find", "--query", "small test problems"])
     assert result.exit_code == 0, result.output
+    assert announced in result.output
     store = Store(tmp_path)
     found = next(run for run in store.list_runs() if run.workflow == Workflow.FIND)
     assert "State: COMPLETED" in result.output
     assert f"Choose one: matharcs solve --from-find {found.id}" in result.output
     result = cli.invoke(app, prefix + ["solve", "--problem", "test-open-problem"])
     assert result.exit_code == 0, result.output
+    assert announced in result.output
     solved = next(run for run in store.list_runs() if run.workflow == Workflow.SOLVE)
     assert solved.state == State.COMPLETED and solved.mode == "chat"
     assert solved.problem.statement == found.problem.statement
@@ -717,6 +727,7 @@ def test_cli_model_and_pro_settings_reach_every_chat_workflow(
     chat_config.backend.model = "gpt-6-astra"
     chat_config.backend.reasoning_effort = "low"
     chat_config.backend.chat.reasoning_mode = "pro"
+    pooled(chat_config)
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(chat_config.model_dump(mode="json")))
     requests = api()
     args = [command] + (["--prompt", "Check a test claim"] if command == "solve" else [])
@@ -745,6 +756,7 @@ def test_cli_resume_continues_the_saved_chat_conversation_on_its_pinned_route(
     chat_config.backend.model = "gpt-6-astra"
     chat_config.backend.reasoning_effort = "max"
     chat_config.backend.chat.reasoning_mode = "pro"
+    pooled(chat_config)
     requests = api()
     store = Store(tmp_path)
     engine = Orchestrator(store)
@@ -752,7 +764,8 @@ def test_cli_resume_continues_the_saved_chat_conversation_on_its_pinned_route(
     assert run.state == State.COMPLETED
     conversation = run.native.solver_response_id or run.native.solve_team.supervisor_response_id
     initial_calls = len(requests)
-    # A saved task keeps its agent: resume offers no model or reasoning options at all.
+    # A saved task keeps its agent: resume offers no model or reasoning options at all, and
+    # needs no pool (this workspace has no config.yaml or agents.json on disk).
     refused = CliRunner().invoke(
         app, ["--root", str(tmp_path), "resume", run.id, "--model", "another-test-model"]
     )

@@ -10,8 +10,8 @@
 
 | 配置段 | 控制什么 |
 | --- | --- |
-| `backend` | 内置的 `default` 智能体：`mode`（`codex` / `chat`）、`codex_auth`、`model`、`reasoning_effort`、联网搜索与网络访问 |
-| `agents` | 池中的其它智能体——见[智能体](agents.cn.md) |
+| `backend` | 不是智能体，只是新建智能体的初始设置：`mode`（`codex` / `chat`）、`codex_auth`、`model`、`reasoning_effort`、联网搜索与网络访问 |
+| `agents` | 在这里定义的池中智能体——见[智能体](agents.cn.md) |
 | `solve`、`formalize` | 团队：`agents`（席位）、`supervisor`、`max_groups`、`supervisor_timeout_seconds`、`board_review_interval_seconds`、`adaptive_coordination` |
 | `formalize.lean` | 控制器的 Lean 检验：`required`、`command`、`library_paths`、时间与内存上限 |
 | `find`、`organize` | 助手（`agent`）；找题时的来源抓取，以及交给求解的档案大小 |
@@ -29,7 +29,7 @@
   运行会暂停，而不是靠猜测继续。
 - `allow_api_billing: false` 会拒绝任何包含 API 计费智能体的任务。
 - `solve.supervisor_timeout_seconds` 限制单次主管调用的时长，设为 `null` 则让长时间的审查自然结束。
-  `backend.native_turn_timeout_seconds` 限制工作者的单个回合（默认不限）。
+  智能体自己的 `native_turn_timeout_seconds`（写在它的 `backend` 里）限制工作者的单个回合（默认不限）。
 
 ## Lean 与内存
 
@@ -75,7 +75,8 @@ agents:
 
 | 0.1 | 0.2 |
 | --- | --- |
-| `solve.parallel_agents: N` | 仍可使用：表示 N 个 `default` 席位；建议改用 `solve.agents` |
+| `backend` 作为每个任务的智能体 | 不再是智能体，只是新建智能体的初始设置：请向池中添加智能体（`codex_identity: default` 沿用 `.matharcs/codex-home` 中的登录） |
+| `solve.parallel_agents: N` | 仍可使用：表示池中第一个智能体的 N 个席位；建议改用 `solve.agents` |
 | `solve.agent_slots`、`solve.supervisor_backend` | 成为池中的智能体，并由团队选用（`solve.agents`、`solve.supervisor`）；`.matharcs/agents.json` 照常读取 |
 | `verification.lean_command`、`lean_library_paths` | `formalize.lean.command`、`library_paths` |
 | `verification.fetch_sources`、`max_sources` 等，以及 `discovery.*` | `find.*` |

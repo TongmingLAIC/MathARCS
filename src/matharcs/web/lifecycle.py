@@ -40,13 +40,17 @@ def unregister_server(server):
         path.unlink(missing_ok=True)
 
 
-def _matches(instance, key):
+def _ours(instance, key):
+    """A UI server of this workspace and configuration, whichever version started it."""
     return (
         isinstance(instance, dict)
         and instance.get("application") == "MathARCS"
-        and instance.get("protocol") == INSTANCE_PROTOCOL
         and instance.get("workspace_key") == key
     )
+
+
+def _matches(instance, key):
+    return _ours(instance, key) and instance.get("protocol") == INSTANCE_PROTOCOL
 
 
 def _request_shutdown(port, key, token):
@@ -87,7 +91,8 @@ def _legacy_ports(port):
 
 
 def status_servers(root, config_path=None, port=None):
-    """Report live matching listeners using only read-only instance requests."""
+    """Report live matching listeners using only read-only instance requests, and name any
+    that another version of MathARCS started for this workspace."""
     from matharcs.web.startup import existing_instance
 
     root = Path(root).resolve()
@@ -104,7 +109,12 @@ def status_servers(root, config_path=None, port=None):
             and (port is None or port == actual_port)
         ):
             candidates.add(actual_port)
-    running = [candidate for candidate in sorted(candidates) if _matches(existing_instance(candidate), key)]
+    instances = {candidate: existing_instance(candidate) for candidate in sorted(candidates)}
+    running = [candidate for candidate, instance in instances.items() if _matches(instance, key)]
+    # Started by another version: it still serves this version's page files, which then
+    # refuse to send it any change.
+    others = [candidate for candidate, instance in instances.items()
+              if _ours(instance, key) and candidate not in running]
     print(f"Workspace: {root}\nConfig: {config_path}", flush=True)
     if running:
         print(f"Status: running ({len(running)} UI server(s))", flush=True)
@@ -116,6 +126,12 @@ def status_servers(root, config_path=None, port=None):
     else:
         print("Status: no reachable UI server", flush=True)
         print("No matching UI server responded for this workspace and configuration.", flush=True)
+    for actual_port in others:
+        print(
+            f"Other version on port {actual_port}: a UI server that another version of MathARCS "
+            "started for this workspace; its page makes no changes. Close it with matharcs serve "
+            "--stop (or Ctrl+C in its terminal).", flush=True,
+        )
     return running
 
 
@@ -141,7 +157,9 @@ def stop_servers(root, config_path=None, port=None):
         if actual_port in stopped:
             continue
         checked.add(actual_port)
-        if not _matches(existing_instance(actual_port), key):
+        # The record it wrote, with its token, identifies this workspace's server whichever
+        # version started it; the shutdown route is the same in every version that registers.
+        if not _ours(existing_instance(actual_port), key):
             continue
         try:
             _request_shutdown(actual_port, key, token)
@@ -162,7 +180,7 @@ def stop_servers(root, config_path=None, port=None):
     # Older running processes have no registry or shutdown route. Explain the
     # one-time restart instead of mistaking them for missing or killing a PID.
     for candidate in _legacy_ports(port):
-        if candidate not in checked and _matches(existing_instance(candidate), key):
+        if candidate not in checked and _ours(existing_instance(candidate), key):
             errors[candidate] = (
                 f"UI server on port {candidate} has no usable shutdown record. "
                 "Close it once with Ctrl+C in its original terminal (or stop its exact PID), "

@@ -1,6 +1,7 @@
 """Independent limits on active groups and their combined researcher count."""
 
 import pytest
+from agents import pooled
 from test_solve_team import TeamBackend, by, problem, supervising
 from typer.testing import CliRunner
 
@@ -16,7 +17,7 @@ def group_config(parallel=4, groups=2, calls=8):
     config = Config()
     config.solve = SolveConfig(parallel_agents=parallel, max_groups=groups)
     config.budget.max_iterations = calls
-    return config
+    return pooled(config)
 
 
 @pytest.mark.parametrize("value", [0, -1, 33, True, 2.5, "2"])
@@ -70,7 +71,7 @@ def test_supervisor_cannot_exceed_group_limit_even_below_agent_limit(store):
     assert resumed.state == State.COMPLETED, resumed.last_error
     assert "exceeds the configured seat/group limits" in backend.calls[1]["prompt"]
     assert [group.id for group in resumed.native.solve_team.groups] == ["route-0", "route-1"]
-    assert set(resumed.native.solve_team.workers) == {"primary", "slot-default-2"} and backend.peak <= 2
+    assert set(resumed.native.solve_team.workers) == {"primary", "slot-agent-2"} and backend.peak <= 2
 
 
 @pytest.mark.parametrize("planning_failure", ["oversized", "timeout"])
@@ -98,10 +99,10 @@ def test_lower_group_cap_on_resume_clamps_old_plan_and_retains_inactive_sessions
     run = engine.drive(engine.create(group_config(calls=4), problem(), workflow=Workflow.SOLVE).id)
     assert run.state == State.COMPLETED and len(run.native.solve_team.groups) == 2
     assert {worker.id: worker.group for worker in run.native.solve_team.workers.values()} == {
-        "primary": "route-a", "slot-default-2": "route-b"}
-    peer = run.native.solve_team.workers["slot-default-2"]
+        "primary": "route-a", "slot-agent-2": "route-b"}
+    peer = run.native.solve_team.workers["slot-agent-2"]
     saved_session, saved_turns = peer.session_id, peer.turns
-    assert (saved_session, saved_turns) == ("session-slot-default-2", 1)
+    assert (saved_session, saved_turns) == ("session-slot-agent-2", 1)
 
     config = Config.model_validate(run.config)
     config.solve.max_groups = 1
@@ -116,7 +117,7 @@ def test_lower_group_cap_on_resume_clamps_old_plan_and_retains_inactive_sessions
     resumed = engine.resume(run.id)
     assert resumed.state == State.COMPLETED and resumed.iteration == 8, resumed.last_error
     assert [group.id for group in resumed.native.solve_team.groups] == ["route-a"]
-    inactive = resumed.native.solve_team.workers["slot-default-2"]
+    inactive = resumed.native.solve_team.workers["slot-agent-2"]
     assert (inactive.session_id, inactive.turns, inactive.group) == (saved_session, saved_turns, "route-b")
     researchers = [call for call in backend.calls if call["author"] != "supervisor"]
     assert len(researchers) == 3
@@ -128,11 +129,11 @@ def test_lower_group_cap_on_resume_clamps_old_plan_and_retains_inactive_sessions
 
 def test_web_start_and_resume_preserve_or_override_group_limit_per_task(store, monkeypatch):
     web = WebService(store.root)
-    monkeypatch.setattr(web, "config", Config)
+    monkeypatch.setattr(web, "config", lambda: pooled(Config()))
     launches = []
     monkeypatch.setattr(web.jobs, "launch", lambda *args, **kwargs: launches.append((args, kwargs)))
     created = web.start(StartRequest(workflow="solve", statement=problem().statement,
-                                    team={"agents": ["default"] * 6}, options=Options(max_groups=2)))
+                                    team={"agents": ["agent"] * 6}, options=Options(max_groups=2)))
     assert created["settings"]["max_groups"] == created["settings"]["effective_max_groups"] == 2
     assert len(created["settings"]["team"]["seats"]) == 6
     web.resume(created["id"], ResumeRequest())
@@ -143,7 +144,7 @@ def test_web_start_and_resume_preserve_or_override_group_limit_per_task(store, m
     assert store.load(created["id"]).config["solve"]["max_groups"] == 2
     with pytest.raises(ValueError, match="team workflows"):
         web.start(StartRequest(workflow="find", options=Options(max_groups=2)))
-    found = Orchestrator(store).create(Config(), workflow=Workflow.FIND)
+    found = Orchestrator(store).create(pooled(Config()), workflow=Workflow.FIND)
     with pytest.raises(ValueError, match="team workflows"):
         web.resume(found.id, ResumeRequest(max_groups=1))
 
@@ -157,17 +158,19 @@ def test_cli_start_and_resume_pass_both_limits_to_execution(store, monkeypatch):
     monkeypatch.setattr("matharcs.cli.common.Orchestrator", factory)
     monkeypatch.setattr("matharcs.cli.research.Orchestrator", factory)
     monkeypatch.setattr("matharcs.cli.tasks.Orchestrator", factory)
+    # The workspace's pool: one agent, seated four times.
+    (store.root / "config.yaml").write_text("agents: [{id: agent}]\n")
     cli = CliRunner()
     prefix = ["--root", str(store.root)]
     started = cli.invoke(app, prefix + ["solve", "--prompt", problem().statement,
-                        "--agents", "default,default,default,default", "--max-groups", "2",
+                        "--agents", "agent,agent,agent,agent", "--max-groups", "2",
                         "--max-iterations", "3"])
     assert started.exit_code == 0, started.output
     run = store.list_runs()[0]
     assert run.config["solve"]["max_groups"] == 2 and run.config["solve"]["parallel_agents"] == 4
     assert run.state == State.COMPLETED and run.iteration == 3
     # Seats belong to the saved task; a continuation can only change limits and direction.
-    refused = cli.invoke(app, prefix + ["resume", run.id, "--agents", "default,default"])
+    refused = cli.invoke(app, prefix + ["resume", run.id, "--agents", "agent,agent"])
     assert refused.exit_code == 2 and store.load(run.id).config == run.config
     resumed = cli.invoke(app, prefix + ["resume", run.id, "--max-groups", "1", "--max-iterations", "6",
                                        "--message", "Try the boundary case."])
@@ -179,6 +182,6 @@ def test_cli_start_and_resume_pass_both_limits_to_execution(store, monkeypatch):
     rejected = cli.invoke(app, prefix + ["solve", "--prompt", problem().statement, "--max-groups", "0"])
     assert rejected.exit_code == 2
     assert len(store.list_runs()) == 1
-    found = Orchestrator(store).create(Config(), workflow=Workflow.FIND)
+    found = Orchestrator(store).create(pooled(Config()), workflow=Workflow.FIND)
     limited = cli.invoke(app, prefix + ["resume", found.id, "--max-groups", "1"])
     assert limited.exit_code == 2 and "apply only to Solve and Formalize" in limited.output

@@ -52,7 +52,7 @@ src/matharcs/
   还可以联网。请用一个不持有敏感内容的用户来运行 MathARCS。
 - **智能体的任务说明**是 MathARCS 的提示词。Codex 不会载入工作区及其上层的 `AGENTS.md`，也不会载入上层的
   技能和项目配置，因此放在某个仓库里的工作区不会继承那个仓库的指令。你放进智能体登录目录的内容（例如
-  `.matharcs/codex-home/AGENTS.md`）和 `~/.agents/skills` 里的技能仍然有效。
+  `.matharcs/codex-accounts/<登录空间>/AGENTS.md`）和 `~/.agents/skills` 里的技能仍然有效。
 - **提交的 Lean 代码**只在无网络的 bubblewrap 中编译，工具链只读并带资源上限；所提交的模块被当作数据来检视。
 - **凭据。** 登录信息保存在 `.matharcs/` 下的私有目录；API 密钥来自环境变量，系统只保存变量名而不保存值。
   任何情况下都不会回退到别的账号、服务商或登录。

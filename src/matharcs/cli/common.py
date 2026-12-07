@@ -9,10 +9,10 @@ from typing import Annotated
 import typer
 from pydantic import ValidationError
 
-from matharcs.config import duration_minutes
+from matharcs.config import duration_minutes, load_config
 from matharcs.models import Level, Run, State, Workflow, validation_summary
 from matharcs.providers.network import apply_network_environment
-from matharcs.providers.pool import workspace_config
+from matharcs.providers.pool import AgentPool, implicit_agent, kind_of
 from matharcs.runtime.orchestrator import Orchestrator, problem_from_text
 from matharcs.storage.core import Store
 
@@ -23,13 +23,14 @@ class ReportLanguage(StrEnum):
 
 
 AgentOption = Annotated[
-    str | None, typer.Option("--agent", help="Pool agent that runs this assistant (default: default)")
+    str | None, typer.Option("--agent", help="Pool agent that runs this assistant "
+                                             "(default: config.yaml's choice, else the first pool agent)")
 ]
 AgentsOption = Annotated[
     str | None,
     typer.Option(
         "--agents",
-        help="Team seats as comma-separated pool agent IDs, e.g. default,default,api. "
+        help="Team seats as comma-separated pool agent IDs, e.g. codex-a,codex-a,api. "
         "Repeat an ID to open several sessions of the same agent.",
     ),
 ]
@@ -73,7 +74,24 @@ def friendly(function):
 def resources(ctx):
     root = ctx.obj["root"]
     apply_network_environment(root)
-    return Store(root), workspace_config(root, ctx.obj["config"])
+    return Store(root), load_config(root, ctx.obj["config"])
+
+
+KINDS = {"codex": "Codex · ChatGPT", "codex-api": "Codex · API key", "responses": "Responses API"}
+
+
+def announce(store, config, workflow, *, agents=None, agent=None):
+    """Say which agent a task takes when it names none."""
+    pool = AgentPool.load(store.root, config)
+    chosen = implicit_agent(config, workflow, pool, agents=agents, agent=agent)
+    if chosen is None:
+        return
+    workflow = Workflow(workflow)
+    count = (config.team(workflow).parallel_agents or 1) if workflow.team else 1
+    first = "first Codex agent" if workflow == Workflow.FORMALIZE else "first"
+    sessions = f" for {count} seats" if count > 1 else ""
+    typer.echo(f"No agent named; using {chosen} ({KINDS[kind_of(pool.entries[chosen][0].backend)]})"
+               f"{sessions}, the {first} in the pool.")
 
 
 def seats(value: str | None) -> list[str] | None:

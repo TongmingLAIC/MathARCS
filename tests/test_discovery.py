@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from agents import AssistantBackend, TeamBackend
+from agents import AssistantBackend, TeamBackend, pooled
 
 from matharcs.config import Config
 from matharcs.find.discovery import problem_fingerprint, project
@@ -14,7 +14,7 @@ from matharcs.storage.core import atomic_write, json_text
 
 @pytest.fixture
 def discovery(store):
-    config = Config()
+    config = pooled(Config())
     engine = Orchestrator(store)
     source = engine.create(config, workflow=Workflow.FIND, discovery_request="Small combinatorial problems")
     first = Problem(id="recommended", title="First suggestion", statement="For every n, P(n).")
@@ -177,6 +177,7 @@ def test_chat_receives_text_and_explicit_binary_omissions(discovery, store):
     engine, source, config = discovery
     atomic_write(store.run_dir(source.id) / "workspace/paper.pdf", "%PDF-test")
     config.backend.mode = "chat"
+    pooled(config)  # The pool agent is now a Responses API agent.
     run = engine.solve_discovered(config, source.id, "chosen")
     assert run.mode == "chat"
     prompt = handoff(store, run)

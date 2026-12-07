@@ -11,8 +11,8 @@ run stores its own frozen copy.
 
 | Section | Controls |
 | --- | --- |
-| `backend` | the built-in `default` agent: `mode` (`codex` / `chat`), `codex_auth`, `model`, `reasoning_effort`, web search and network access |
-| `agents` | more pool agents — [Agents](agents.md) |
+| `backend` | not an agent: the settings a new agent starts from — `mode` (`codex` / `chat`), `codex_auth`, `model`, `reasoning_effort`, web search and network access |
+| `agents` | pool agents defined here — [Agents](agents.md) |
 | `solve`, `formalize` | the team: `agents` (seats), `supervisor`, `max_groups`, `supervisor_timeout_seconds`, `board_review_interval_seconds`, `adaptive_coordination` |
 | `formalize.lean` | the controller's Lean check: `required`, `command`, `library_paths`, time and memory limits |
 | `find`, `organize` | the assistant (`agent`); Find's source fetching and the size of the dossier it hands to Solve |
@@ -31,7 +31,8 @@ run stores its own frozen copy.
   some call did not report its usage, the run pauses rather than guess.
 - `allow_api_billing: false` refuses any task with an API-billed agent.
 - `solve.supervisor_timeout_seconds` bounds one supervision call; `null` lets a long review
-  finish. `backend.native_turn_timeout_seconds` bounds one worker turn (default: unbounded).
+  finish. An agent's own `native_turn_timeout_seconds` (in its `backend`) bounds one worker
+  turn (default: unbounded).
 
 ## Lean and memory
 
@@ -80,7 +81,8 @@ A 0.1 `config.yaml` still loads; removed keys are dropped and moved ones are tra
 
 | 0.1 | 0.2 |
 | --- | --- |
-| `solve.parallel_agents: N` | still accepted: N seats of `default`; prefer `solve.agents` |
+| `backend`, the agent of every task | not an agent, only the settings a new agent starts from: add one to the pool (`codex_identity: default` keeps the login in `.matharcs/codex-home`) |
+| `solve.parallel_agents: N` | still accepted: N seats of the first pool agent; prefer `solve.agents` |
 | `solve.agent_slots`, `solve.supervisor_backend` | pool agents the team selects (`solve.agents`, `solve.supervisor`); `.matharcs/agents.json` is read as before |
 | `verification.lean_command`, `lean_library_paths` | `formalize.lean.command`, `library_paths` |
 | `verification.fetch_sources`, `max_sources`, … and `discovery.*` | `find.*` |

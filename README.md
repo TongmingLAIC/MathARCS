@@ -64,16 +64,19 @@ conda env create -f environment.yml && conda activate matharcs   # or: pip insta
 matharcs serve --open
 ```
 
-In the browser: **Agent pool** → sign the `default` agent in with ChatGPT (a login kept
-inside this workspace, separate from your normal Codex CLI) → **New task** → type a problem →
-choose seats → **Start solving**. Tasks run in the background; close the page and come back.
+In the browser: **Agent pool** → **Add an agent** → **Sign in with ChatGPT** on its card (a
+login kept inside this workspace, separate from your normal Codex CLI) → **New task** → type a
+problem → choose seats → **Start solving**. Tasks run in the background; close the page and
+come back.
 
 The same from a terminal:
 
 ```bash
-matharcs agents login                                   # sign in the agent `default` (or: login <id>)
+matharcs agents add codex-a                             # a Codex agent with its own ChatGPT login
+matharcs agents login codex-a                           # sign it in, inside this workspace
 matharcs agents test                                    # one minimal request per agent: is it accepted?
-matharcs solve --prompt "Prove that ..." --agents default,default --budget-time 2h
+matharcs agents usage                                   # usage left on each ChatGPT login, and its resets
+matharcs solve --prompt "Prove that ..." --agents codex-a,codex-a --budget-time 2h
 matharcs formalize --from-run run-xxxxxxxxxxxx          # needs Lean 4 + bubblewrap, see docs
 matharcs organize --from-run run-xxxxxxxxxxxx           # zh + en manuscript, Markdown/PDF
 matharcs find --query "open conjectures in combinatorics that could be formalized"

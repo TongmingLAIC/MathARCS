@@ -11,12 +11,13 @@ import threading
 
 import pytest
 import yaml
-from agents import STATEMENT, TeamBackend
+from agents import STATEMENT, TeamBackend, pooled
 from test_web import SIGNED_IN, serving
 from test_web_account import SCRIPT
 
 from matharcs.config import AgentSlot, BackendConfig, Config
 from matharcs.models import Problem, Workflow
+from matharcs.providers.codex import NativeWorkBackend
 from matharcs.providers.pool import AgentPool, AgentRoster, AgentRosterStore
 from matharcs.runtime.orchestrator import Orchestrator
 from matharcs.web.account import AccountRPC, CodexAccount
@@ -87,9 +88,9 @@ def test_private_roster_roundtrip_contains_env_names_never_values(tmp_path, monk
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
     assert len(store.load().agents) == 2
     public = AgentPool.load(tmp_path, Config()).public()
+    # config.yaml's backend is no agent: the pool is exactly the agents saved.
     assert [(item["id"], item["source"], item["kind"]) for item in public] == [
-        ("default", "builtin", "codex"), ("agent-a", "workspace", "codex"),
-        ("agent-b", "workspace", "responses")]
+        ("agent-a", "workspace", "codex"), ("agent-b", "workspace", "responses")]
     listed = {item["id"]: item for item in public}
     assert (listed["agent-b"]["api_key_env"], listed["agent-b"]["api_key_configured"]) == (
         "TEST_AGENT_API_KEY", True)
@@ -98,10 +99,9 @@ def test_private_roster_roundtrip_contains_env_names_never_values(tmp_path, monk
     assert "synthetic-private-key" not in store.path.read_text()
     assert "synthetic-private-key" not in json.dumps(public)
     assert store.load().agents[0].backend.codex_identity == "agent-a"
-    assert (listed["default"]["account"], listed["agent-a"]["account"], listed["agent-b"]["account"]) == (
-        "default", "agent-a", None)
+    assert (listed["agent-a"]["account"], listed["agent-b"]["account"]) == ("agent-a", None)
     monkeypatch.delenv("TEST_AGENT_API_KEY")
-    assert AgentPool.load(tmp_path, Config()).public()[2]["api_key_configured"] is False
+    assert AgentPool.load(tmp_path, Config()).public()[1]["api_key_configured"] is False
 
 
 @pytest.mark.parametrize("link", ["directory", "symlink", "hardlink"])
@@ -158,7 +158,7 @@ def test_http_refuses_unsafe_connections_without_echoing_or_saving_them(tmp_path
         assert response.status_code == 400, response.text
         for value in ("private", "password", "sk-not-an-env-name"):
             assert value not in response.text
-        assert [item["id"] for item in client.get("/api/agents").json()["agents"]] == ["default"]
+        assert client.get("/api/agents").json()["agents"] == []
     # All or nothing: the valid entry of a refused request is not saved either.
     assert not AgentRosterStore(tmp_path).path.exists()
 
@@ -180,8 +180,7 @@ def test_agents_saved_by_the_previous_version_are_read_as_pool_agents(tmp_path):
     with serving(WebService(tmp_path)) as (client, _):
         listed = client.get("/api/agents").json()["agents"]
         assert [(item["id"], item["source"], item["kind"], item["account"]) for item in listed] == [
-            ("default", "builtin", "codex", "default"), ("agent-a", "workspace", "codex", "agent-a"),
-            ("agent-b", "workspace", "codex", "agent-b")]
+            ("agent-a", "workspace", "codex", "agent-a"), ("agent-b", "workspace", "codex", "agent-b")]
         assert client.get("/api/bootstrap").json()["config_error"] is None
     # Reading translates in memory only; the file is rewritten when the user next saves the pool.
     assert store.path.read_text() == saved
@@ -209,8 +208,7 @@ def test_pool_entries_written_by_hand_in_the_old_layout_are_read(tmp_path):
     assert [item.id for item in store.load().agents] == ["agent-a", "agent-b"]
     with serving(WebService(tmp_path)) as (client, _):
         listed = client.get("/api/agents").json()["agents"]
-        assert [(item["id"], item["source"]) for item in listed] == [
-            ("default", "builtin"), ("agent-a", "workspace"), ("agent-b", "workspace")]
+        assert [(item["id"], item["source"]) for item in listed] == [("agent-a", "workspace"), ("agent-b", "workspace")]
 
 
 def test_pool_http_csrf_and_account_scope(tmp_path):
@@ -218,8 +216,13 @@ def test_pool_http_csrf_and_account_scope(tmp_path):
     with serving(service) as (client, server):
         server.agents.account_factory = FakeAccount
         data = client.get("/api/agents").json()
-        assert data["model_defaults"] == {"model": "gpt-6-astra", "reasoning_effort": "max"}
-        assert [item["id"] for item in data["agents"]] == ["default"] and data["providers"] == []
+        # A new agent starts from config.yaml's backend: the page gets what its form shows of it.
+        assert data["template"] == {
+            "kind": "codex", "mode": "codex", "provider": None, "model": "gpt-6-astra",
+            "reasoning_effort": "max", "codex_auth": "chatgpt", "codex_api_key_env": "OPENAI_API_KEY",
+            "chat": {"api_key_env": "OPENAI_API_KEY", "base_url": "https://api.openai.com/v1"}}
+        assert (data["agents"], data["providers"], data["original_login"], data["legacy_default"]) == (
+            [], [], False, None)
         headers = {"X-MathARCS-Token": data["csrf_token"]}
         payload = {"agents": [agent(), agent("agent-b")]}
         assert client.post("/api/agents", json=payload).status_code == 403
@@ -232,36 +235,84 @@ def test_pool_http_csrf_and_account_scope(tmp_path):
         assert saved.headers["cache-control"] == "no-store"
         assert saved.json()["csrf_token"] == server.csrf_token
         assert [(item["id"], item["source"], item["editable"]) for item in saved.json()["agents"]] == [
-            ("default", "builtin", False), ("agent-a", "workspace", True), ("agent-b", "workspace", True)]
-        # Only the entries this page manages carry an editable connection profile.
-        assert [item["backend"] is not None for item in saved.json()["agents"]] == [False, True, True]
+            ("agent-a", "workspace", True), ("agent-b", "workspace", True)]
+        # The entries this page manages carry the settings its form edits, never connection details.
+        assert [sorted(item["backend"]) for item in saved.json()["agents"]] == [sorted(
+            ["mode", "provider", "model", "reasoning_effort", "codex_auth", "codex_api_key_env", "chat",
+             "codex_identity"])] * 2
+        assert "codex_command" not in saved.text and "native" not in saved.text
         assert saved.json()["agents"] == client.get("/api/bootstrap").json()["pool"]
-        for identifier in ("default", "agent-a", "agent-b"):
+        for identifier in ("agent-a", "agent-b"):
             response = client.get(f"/api/agents/{identifier}/account")
             assert response.json()["authenticated"]
         accounts = list(server.agents.accounts.values())
-        # `default` is the workspace's own login; every other agent has its own namespace.
-        assert [item.profile for item in accounts] == [None, "agent-a", "agent-b"]
+        # Every agent has its own login namespace unless it names another one.
+        assert [item.profile for item in accounts] == ["agent-a", "agent-b"]
         assert client.post("/api/agents/agent-a/account/logout", json={}, headers=headers).status_code == 400
         assert client.post("/api/agents/agent-a/account/logout", json={
             "confirm_account_change": True,
         }, headers=headers).status_code == 200
         assert not client.get("/api/agents/agent-a/account").json()["authenticated"]
         assert client.get("/api/agents/agent-b/account").json()["authenticated"]
-        assert client.get("/api/agents/default/account").json()["authenticated"]
+        # There is no built-in agent behind `default` any more; the refusal says how to keep its login.
+        former = client.get("/api/agents/default/account")
+        assert former.status_code == 400 and "no longer has a built-in `default` agent" in former.json()["error"]
+        assert "--account default" in former.json()["error"]
         assert client.get("/api/agents/unknown/account").status_code == 400
         assert client.get("/api/agents/agent-a/account/logout").status_code == 405
+        assert len(server.agents.accounts) == 2
         # Replacing the pool closes the clients of agents that left it, and only those.
         assert client.post("/api/agents", json={"agents": [agent()]}, headers=headers).status_code == 200
-        assert [item.profile for item in server.agents.accounts.values()] == [None, "agent-a"]
-        assert [item.closed for item in accounts] == [False, False, True]
+        assert [item.profile for item in server.agents.accounts.values()] == ["agent-a"]
+        assert [item.closed for item in accounts] == [False, True]
         assert client.get("/api/agents/agent-b/account").status_code == 400
     assert all(account.closed for account in accounts)
 
 
+def test_new_agents_start_from_the_backend_template_and_edits_keep_what_the_page_never_sees(tmp_path):
+    """The page posts only what its form shows. A new agent starts from config.yaml's backend; an
+    edit starts from the stored agent, keeps its connection details and keeps its place."""
+    write_config(tmp_path, backend={"model": "template-model", "reasoning_effort": "high",
+                                    "codex_command": "/opt/scripted/codex", "native_web_search": "cached",
+                                    "codex_identity": "template-login"})
+    save_roster(tmp_path, [
+        {"id": "first", "label": "First", "backend": {
+            "mode": "codex", "codex_command": "/opt/own/codex", "native_network_access": False,
+            "model": "first-model", "reasoning_effort": "low"}},
+        {"id": "second", "backend": {"mode": "chat", "model": "chat-model"}},
+    ])
+    with serving(WebService(tmp_path)) as (client, server):
+        listing = client.get("/api/agents")
+        template = listing.json()["template"]
+        assert (template["kind"], template["model"], template["reasoning_effort"]) == ("codex", "template-model", "high")
+        # Neither the template's login nor any agent's command reaches the page.
+        assert "codex_identity" not in template and "/opt/" not in listing.text
+        posted = {"agents": [
+            {"id": "new", "label": "New"},
+            {"id": "second"},
+            {"id": "first", "backend": {"mode": "codex", "codex_auth": "chatgpt", "model": "edited-model"}},
+        ]}
+        saved = client.post("/api/agents", json=posted, headers={"X-MathARCS-Token": server.csrf_token})
+        assert saved.status_code == 200, saved.text
+        # Stored agents keep their places whatever order is posted; a new one follows them.
+        assert [(item["id"], item["label"]) for item in saved.json()["agents"]] == [
+            ("first", "First"), ("second", None), ("new", "New")]
+        assert "/opt/" not in saved.text
+    stored = {agent.id: agent.backend for agent in AgentRosterStore(tmp_path).load().agents}
+    first, second, new = stored["first"], stored["second"], stored["new"]
+    # The edit changed the model, dropped the effort chosen for the old one, and kept the rest.
+    assert (first.model, first.reasoning_effort, first.codex_command, first.native_network_access,
+            first.codex_identity) == ("edited-model", None, "/opt/own/codex", False, "first")
+    assert (second.mode, second.model) == ("chat", "chat-model")
+    # The new agent: the template's settings, Codex with a ChatGPT login, and a login of its own.
+    assert (new.mode, new.codex_auth, new.model, new.reasoning_effort, new.codex_command,
+            new.native_web_search, new.codex_identity) == (
+        "codex", "chatgpt", "template-model", "high", "/opt/scripted/codex", "cached", "new")
+
+
 def test_connection_test_is_an_explicit_request_through_the_agents_own_route(tmp_path):
     """A live check spends the agent's quota: one agent per click, never without the token."""
-    save_roster(tmp_path, [agent("agent-a", "chat")])
+    save_roster(tmp_path, [agent("agent-a", "chat"), agent("agent-b")])
     asked = []
 
     def scripted(backend, root, config):
@@ -277,15 +328,18 @@ def test_connection_test_is_an_explicit_request_through_the_agents_own_route(tmp
         assert client.get("/api/agents/agent-a/test").status_code == 404
         assert client.post("/api/agents/agent-a/test", json={"model": "other"}, headers=headers).status_code == 400
         assert client.post("/api/agents/unknown/test", json={}, headers=headers).status_code == 400
+        former = client.post("/api/agents/default/test", json={}, headers=headers)
+        assert former.status_code == 400 and "no longer has a built-in `default` agent" in former.json()["error"]
         assert asked == []
         refused = client.post("/api/agents/agent-a/test", json={}, headers=headers)
         assert refused.status_code == 200 and refused.json() == {
             "ok": False, "seconds": 0.4, "model": "test-model",
             "error": "The provider refused this account (restricted, HTTP 400)"}
-        assert client.post("/api/agents/default/test", json={}, headers=headers).json()["ok"] is True
-        assert asked == [("chat", "TEST_AGENT_API_KEY", tmp_path), ("codex", "OPENAI_API_KEY", tmp_path)]
+        assert client.post("/api/agents/agent-b/test", json={}, headers=headers).json()["ok"] is True
+        assert asked == [("chat", "TEST_AGENT_API_KEY", tmp_path), ("codex", "TEST_AGENT_API_KEY", tmp_path)]
         # Nothing about the pool or its logins changed.
-        assert [item["id"] for item in client.get("/api/agents").json()["agents"]] == ["default", "agent-a"]
+        assert [item["id"] for item in client.get("/api/agents").json()["agents"]] == ["agent-a", "agent-b"]
+        assert not server.agents.accounts
 
 
 def test_config_yaml_agents_cannot_be_shadowed_or_edited_from_the_browser(tmp_path, monkeypatch):
@@ -301,18 +355,20 @@ def test_config_yaml_agents_cannot_be_shadowed_or_edited_from_the_browser(tmp_pa
         headers = {"X-MathARCS-Token": server.csrf_token}
         listed = client.get("/api/agents").json()["agents"]
         assert [(item["id"], item["source"], item["editable"], item["backend"]) for item in listed] == [
-            ("default", "builtin", False, None), ("declared", "config", False, None)]
-        for identifier in ("declared", "default"):
+            ("declared", "config", False, None)]
+        # Neither a config.yaml agent nor the name of the workspace's original login can be taken.
+        for identifier, reason in (("declared", "Already defined in config.yaml: declared"),
+                                   ("default", "`default` names the workspace's original Codex login")):
             response = client.post("/api/agents", json={"agents": [agent("extra"), agent(identifier)]},
                                    headers=headers)
-            assert response.status_code == 400 and "config.yaml" in response.json()["error"]
+            assert response.status_code == 400 and reason in response.json()["error"]
             assert not AgentRosterStore(tmp_path).path.exists()
         duplicate = client.post("/api/agents", json={"agents": [agent("extra"), agent("extra")]}, headers=headers)
         assert duplicate.status_code == 400 and "unique" in duplicate.json()["error"]
         saved = client.post("/api/agents", json={"agents": [agent("extra")]}, headers=headers)
         assert saved.status_code == 200
         assert [(item["id"], item["source"]) for item in saved.json()["agents"]] == [
-            ("default", "builtin"), ("declared", "config"), ("extra", "workspace")]
+            ("declared", "config"), ("extra", "workspace")]
         # A pool file that already contains the id (written before config.yaml declared it) loses.
         shadow = agent("declared")
         shadow["backend"]["model"] = "shadow-model"
@@ -369,10 +425,11 @@ def test_agents_sharing_a_login_namespace_share_one_account(tmp_path, monkeypatc
         ("deep", "deep", "team")]
 
 
-def test_mixed_start_pins_each_selected_agent_and_ignores_default_login(tmp_path, monkeypatch):
+def test_mixed_start_pins_each_selected_agent_and_reads_only_their_logins(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_AGENT_API_KEY", "synthetic-private-key")
     service = WebService(tmp_path)
-    save_roster(tmp_path, [agent("api-first", "chat"), agent("codex-second")])
+    # The pool's first agent, a ChatGPT login, is one this task does not select.
+    save_roster(tmp_path, [agent("idle"), agent("api-first", "chat"), agent("codex-second")])
     launched = []
     monkeypatch.setattr(service.jobs, "launch", lambda *args, **kwargs: launched.append((args, kwargs)))
     with serving(service) as (client, server):
@@ -403,7 +460,7 @@ def test_mixed_start_pins_each_selected_agent_and_ignores_default_login(tmp_path
         assert shown["agents"] == ["api-first", "codex-second", "codex-second"]
         assert "synthetic-private-key" not in response.text
         assert "synthetic-private-key" not in client.get(f"/api/runs/{run.id}").text
-        # One status read for the selected login namespace; the workspace default is never consulted.
+        # One status read for the selected login namespace; no other login is consulted.
         account, = server.agents.accounts.values()
         assert account.profile == "codex-second" and account.calls == ["status"]
     assert launched == [((run.id, "drive"), {})]
@@ -464,7 +521,8 @@ def test_pool_preflight_rejects_before_problem_or_run_creation(tmp_path, monkeyp
 
 def test_assistant_preflight_names_the_selected_agent(tmp_path, monkeypatch):
     service = WebService(tmp_path)
-    save_roster(tmp_path, [agent("writer")])
+    # The pool's first agent, a ChatGPT login, is not the one selected.
+    save_roster(tmp_path, [agent("idle"), agent("writer")])
     monkeypatch.setattr(service.jobs, "launch", lambda *a, **kw: pytest.fail("Must not launch"))
     with serving(service) as (client, server):
         server.agents.account_factory = FakeAccount
@@ -474,6 +532,14 @@ def test_assistant_preflight_names_the_selected_agent(tmp_path, monkeypatch):
         assert response.status_code == 400
         assert [account.profile for account in server.agents.accounts.values()] == ["writer"]
         assert response.json()["error"].startswith("Agent writer: ")
+        assert "No agent was named" not in response.json()["error"]
+        # A task that names no agent takes the pool's first, and a refusal says it was taken so.
+        server.agents.account(server.agents.backend("idle")).signed_in = False
+        for body in ({"workflow": "find"}, {"workflow": "solve", "statement": "Do not persist"}):
+            response = client.post("/api/runs", json=body, headers={"X-MathARCS-Token": server.csrf_token})
+            assert response.status_code == 400 and response.json()["error"] == (
+                "Agent idle: sign in with ChatGPT on the Agent pool page. "
+                "No agent was named, so this task took idle, the first agent in the pool.")
 
 
 @pytest.mark.parametrize("change", ["removed", "edited"])
@@ -512,7 +578,7 @@ def test_resume_uses_pinned_seats_after_pool_edited_or_removed(tmp_path, monkeyp
             "workflow": "solve", "statement": "A new task", "team": {"agents": ["api-first", "codex-second"]},
         }, headers=headers)
         if change == "removed":
-            assert again.status_code == 400 and "Unknown agent" in again.json()["error"]
+            assert again.status_code == 400 and "The agent pool is empty" in again.json()["error"]
         else:
             assert again.status_code == 202, again.text
             fresh = service.store.load(again.json()["id"]).config["solve"]["agent_slots"]
@@ -529,6 +595,7 @@ def test_team_chosen_in_the_browser_replaces_the_one_config_yaml_defines(tmp_pat
     monkeypatch.setenv("TEST_AGENT_API_KEY", "synthetic-private-key")
     config = Config()
     config.backend.model = "visible-default-model"
+    pooled(config)  # config.yaml also declares a pool agent of its own, `agent`
     inline = agent("api-slot", "chat")
     config.solve.agent_slots = [AgentSlot(id="api-slot", backend=BackendConfig.model_validate(inline["backend"]))]
     if dedicated:
@@ -541,19 +608,19 @@ def test_team_chosen_in_the_browser_replaces_the_one_config_yaml_defines(tmp_pat
         # The page lists what config.yaml defines, and offers it as the default team.
         shown = client.get("/api/bootstrap").json()
         assert [(item["id"], item["source"]) for item in shown["pool"]] == [
-            ("default", "builtin"), ("api-slot", "config"),
+            ("agent", "config"), ("api-slot", "config"),
             *([("solve-supervisor", "config")] if dedicated else [])]
         assert shown["defaults"]["solve"]["agents"] == ["api-slot"]
         assert shown["defaults"]["solve"]["supervisor"] == ("solve-supervisor" if dedicated else None)
         response = client.post("/api/runs", json={
             "workflow": "solve", "statement": "Explicit browser choice",
-            "team": {"agents": ["default"]}, "model": "visible-selection",
+            "team": {"agents": ["agent"]}, "model": "visible-selection",
         }, headers=headers)
         assert response.status_code == 202, response.text
         run = service.store.load(response.json()["id"])
         seats = run.config["solve"]["agent_slots"]
         assert [(seat["id"], seat["agent"], seat["backend"]["mode"]) for seat in seats] == [
-            ("default", "default", "codex")]
+            ("agent", "agent", "codex")]
         # The form states the whole team: no supervisor chosen means seat 1 supervises.
         assert run.config["solve"]["supervisor"] is None
         assert run.config["solve"]["supervisor_backend"] is None
@@ -571,8 +638,10 @@ def test_team_chosen_in_the_browser_replaces_the_one_config_yaml_defines(tmp_pat
         supervisor = configured.config["solve"]["supervisor_backend"]
         assert (supervisor["model"] if dedicated else supervisor) == ("visible-default-model" if dedicated else None)
         if dedicated:
-            # A supervisor that named no login keeps the workspace login it used before.
+            # A supervisor that named no login keeps the workspace's original login, pinned as before.
             assert supervisor["codex_identity"] is None
+            pinned = NativeWorkBackend(BackendConfig.model_validate(supervisor), tmp_path).identity.home
+            assert pinned == tmp_path.resolve() / ".matharcs" / "codex-home"
             assert configured.config["solve"]["supervisor"] == "solve-supervisor"
     assert service.config().solve.agents == ["api-slot"] and not service.config().solve.agent_slots
 
@@ -581,7 +650,8 @@ def test_team_chosen_in_the_browser_replaces_the_one_config_yaml_defines(tmp_pat
 def test_mixed_chat_primary_blocks_used_codex_account_changes(tmp_path, monkeypatch, action):
     monkeypatch.setenv("TEST_AGENT_API_KEY", "synthetic-private-key")
     service = WebService(tmp_path)
-    save_roster(tmp_path, [agent("api-first", "chat"), agent("codex-second"), agent("idle")])
+    save_roster(tmp_path, [agent("api-first", "chat"), agent("codex-second"), agent("idle"),
+                           agent("original", codex_identity="default")])
     run = Orchestrator(service.store).create(
         service.config(), problem("active"), workflow=Workflow.SOLVE, agents=["api-first", "codex-second"])
     assert run.mode == "chat"
@@ -599,10 +669,13 @@ def test_mixed_chat_primary_blocks_used_codex_account_changes(tmp_path, monkeypa
             # Signing in, or cancelling a pending code, cannot replace the login a worker is using.
             assert response.status_code == 200
             assert [account.calls for account in server.agents.accounts.values()] == [[action, "status"]]
-        # Logins the running task does not use stay manageable.
-        for identifier in ("idle", "default"):
+        # Logins the running task does not use stay manageable, the workspace's original one included.
+        for identifier in ("idle", "original"):
             other = client.post(f"/api/agents/{identifier}/account/{action}", json=payload, headers=headers)
             assert other.status_code == 200
+        # An agent that adopts the original login signs in from it, as the former built-in agent did.
+        assert {account.profile for account in server.agents.accounts.values()} == {
+            None, "idle", *({"codex-second"} if action in {"login", "cancel"} else set())}
         assert client.post(f"/api/agents/api-first/account/{action}", json=payload,
                            headers=headers).status_code == 400
 
@@ -613,13 +686,13 @@ def test_named_rpc_credentials_are_separate_from_workspace_and_sibling(tmp_path,
     executable.chmod(0o755)
     monkeypatch.setenv("ACCOUNT_TEST_LOG", str(tmp_path / "methods.log"))
     monkeypatch.setenv("ACCOUNT_TEST_COMPLETE", "success")
-    default = CodexAccount(lambda: str(executable), root=tmp_path)
+    original = CodexAccount(lambda: str(executable), root=tmp_path)
     first = CodexAccount(lambda: str(executable), root=tmp_path, profile="first")
     second = CodexAccount(lambda: str(executable), root=tmp_path, profile="second")
     try:
         assert first.start()["login"]
         assert first.status()["authenticated"]
-        assert not default.status()["authenticated"]
+        assert not original.status()["authenticated"]
         assert not second.status()["authenticated"]
         assert second.start()["login"]
         assert second.status()["authenticated"]
@@ -629,7 +702,7 @@ def test_named_rpc_credentials_are_separate_from_workspace_and_sibling(tmp_path,
         assert (tmp_path / ".matharcs/codex-accounts/first/auth.json").exists()
         assert not (tmp_path / ".matharcs/codex-home/auth.json").exists()
     finally:
-        for account in (default, first, second):
+        for account in (original, first, second):
             account.close()
 
 
@@ -805,7 +878,9 @@ def test_http_pool_seats_drive_and_resume_through_exact_original_routes(
         client.timeout = 300
         server.agents.account_factory = Account
         client.headers["X-MathARCS-Token"] = client.get("/api/agents").json()["csrf_token"]
-        saved = client.post("/api/agents", json={"agents": roster})
+        # The pool's first agent, a ChatGPT login, is not one of the seats.
+        idle = {"id": "idle", "backend": {"mode": "codex", "model": "idle-model"}}
+        saved = client.post("/api/agents", json={"agents": [idle, *roster]})
         assert saved.status_code == 200, saved.text
         selection = [item["id"] for item in roster]
         response = client.post("/api/runs", json={
@@ -862,7 +937,7 @@ def test_http_pool_seats_drive_and_resume_through_exact_original_routes(
             if item["backend"]["mode"] == "codex"
             and item["backend"].get("codex_auth", "chatgpt") == "chatgpt"
         }
-        # Admission read exactly the logins the task is pinned to, never the workspace default.
+        # Admission read exactly the logins the task is pinned to, never another one.
         assert set(checked_identities) == expected
         assert set(checked_api_identities) == {
             item["id"] for item in roster

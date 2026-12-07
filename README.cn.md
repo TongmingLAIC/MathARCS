@@ -59,15 +59,18 @@ conda env create -f environment.yml && conda activate matharcs   # 或：pip ins
 matharcs serve --open
 ```
 
-在浏览器中：**智能体池** → 用 ChatGPT 登录 `default` 智能体（登录信息保存在本工作区，与你平时的
-Codex CLI 登录互不影响）→ **新建任务** → 输入问题 → 选择席位 → **开始求解**。任务在后台运行，可以关闭页面稍后回来。
+在浏览器中：**智能体池** → **添加智能体** → 在它的卡片上**用 ChatGPT 登录**（登录信息保存在本工作区，
+与你平时的 Codex CLI 登录互不影响）→ **新建任务** → 输入问题 → 选择席位 → **开始求解**。任务在后台运行，
+可以关闭页面稍后回来。
 
 终端中的等价操作：
 
 ```bash
-matharcs agents login                                   # 登录智能体 `default`（或：login <id>）
+matharcs agents add codex-a                             # 一个使用自己 ChatGPT 登录的 Codex 智能体
+matharcs agents login codex-a                           # 在本工作区内登录
 matharcs agents test                                    # 每个智能体发一次最小请求，确认服务商接受
-matharcs solve --prompt "证明……" --agents default,default --budget-time 2h
+matharcs agents usage                                   # 每个 ChatGPT 登录的剩余额度和重置时间
+matharcs solve --prompt "证明……" --agents codex-a,codex-a --budget-time 2h
 matharcs formalize --from-run run-xxxxxxxxxxxx          # 需要 Lean 4 和 bubblewrap，见文档
 matharcs organize --from-run run-xxxxxxxxxxxx           # 中英文论文稿，Markdown/PDF
 matharcs find --query "组合数学中可形式化的公开猜想"

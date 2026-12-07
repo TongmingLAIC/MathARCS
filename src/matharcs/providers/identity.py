@@ -75,3 +75,24 @@ class CodexIdentity:
             "log_dir": str(home / "log"),
         }
         return [item for key, value in settings.items() for item in ("-c", f"{key}={json.dumps(value)}")]
+
+
+class CatalogIdentity(CodexIdentity):
+    """The login-free Codex home that reads the model catalog (``model/list``).
+
+    Never an agent's login: it is outside the ``-home`` and ``-accounts`` names, so no agent
+    namespace can reach it, and it is refused once it holds a login.
+    """
+
+    def __init__(self, root: Path | None = None, *, excluded_env=()):
+        super().__init__(root, excluded_env=excluded_env)
+        self.home = self.root / ".matharcs" / "codex-catalog"
+
+    def prepare(self):
+        home = super().prepare()
+        if os.path.lexists(home / "auth.json"):
+            raise ValueError(
+                "MathARCS's model catalog directory (.matharcs/codex-catalog) must hold no login; "
+                "remove its auth.json"
+            )
+        return home

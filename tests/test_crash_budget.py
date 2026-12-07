@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from agents import pooled
 from test_solve_continuation import PARTIAL, ScriptedBackend, candidate, problem, research
 
 from matharcs.config import Config
@@ -24,7 +25,7 @@ def crashed(store, monkeypatch):
     current = start + timedelta(hours=20)
     monkeypatch.setattr(budget, "now", lambda: current.isoformat())
     monkeypatch.setattr("matharcs.runtime.native.now", lambda: current.isoformat())
-    config = Config()
+    config = pooled(Config())
     config.budget.max_wall_time_minutes = 10
     config.budget.max_iterations = 5
     config.budget.solve_until_budget_exhausted = True

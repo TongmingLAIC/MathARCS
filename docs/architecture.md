@@ -71,7 +71,8 @@ kind and their acceptance gate.
 - **An agent's brief** is MathARCS's prompt. Codex loads no `AGENTS.md` from the workspace or
   above it, and no skills or project configuration from above it, so a workspace kept inside
   a repository does not inherit that repository's instructions. What you place in an agent's
-  login directory (such as `.matharcs/codex-home/AGENTS.md`) or in `~/.agents/skills` does apply.
+  login directory (such as `.matharcs/codex-accounts/<namespace>/AGENTS.md`) or in
+  `~/.agents/skills` does apply.
 - **Submitted Lean** is compiled only inside bubblewrap without network, with a read-only
   toolchain and resource limits. Submitted modules are inspected as data.
 - **Credentials.** Logins live in private directories under `.matharcs/`; API keys come from

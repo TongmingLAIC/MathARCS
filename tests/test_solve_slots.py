@@ -7,6 +7,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from agents import pooled
 from test_solve_team import problem
 
 from matharcs.config import AgentSlot, BackendConfig, ChatConfig, Config, SolveConfig
@@ -118,9 +119,9 @@ def test_slots_require_matching_parallelism_unique_ids_and_isolated_native_route
     with pytest.raises(ValueError, match="cannot select"):
         AgentSlot(id="one", backend=BackendConfig(mode="chat", codex_identity="one"))
     # A seat resolved from the pool keeps that agent's login instead of opening its own.
-    pooled = AgentSlot(id="one-2", agent="one", backend=BackendConfig(codex_identity="one"))
-    assert pooled.backend.codex_identity == "one"
-    assert SolveConfig(agent_slots=[slot, pooled]).parallel_agents == 2
+    seat = AgentSlot(id="one-2", agent="one", backend=BackendConfig(codex_identity="one"))
+    assert seat.backend.codex_identity == "one"
+    assert SolveConfig(agent_slots=[slot, seat]).parallel_agents == 2
 
 
 @pytest.mark.parametrize("value", ["sk-not-an-env-name", "MY KEY", "x=y", "", "A" * 129])
@@ -397,22 +398,24 @@ def test_a_limited_seat_sits_out_and_its_work_never_moves_to_another_account(sto
 
 def test_a_failure_is_attributed_to_the_pool_agent_and_to_its_seat_when_they_differ(store):
     """The user fixes an account, so the pool agent is named; the seat only when it adds something."""
-    run = Orchestrator(store).create(Config(), problem(), workflow=Workflow.SOLVE,
-                                     agents=["default", "default"], supervisor="default")
+    run = Orchestrator(store).create(pooled(Config()), problem(), workflow=Workflow.SOLVE,
+                                     agents=["agent", "agent"], supervisor="agent")
     team = Config.model_validate(run.config).team(Workflow.SOLVE)
-    assert agent_name(team, {"slot_id": "default", "worker_id": "primary"}) == "default"
-    assert agent_name(team, {"slot_id": "default-2", "worker_id": "slot-default-2"}) == "default (seat default-2)"
+    assert agent_name(team, {"slot_id": "agent", "worker_id": "primary"}) == "agent"
+    assert agent_name(team, {"slot_id": "agent-2", "worker_id": "slot-agent-2"}) == "agent (seat agent-2)"
     assert agent_name(team, {"route_kind": "supervisor", "slot_id": None,
-                             "worker_id": "supervisor"}) == "default (supervisor)"
+                             "worker_id": "supervisor"}) == "agent (supervisor)"
     # A seat-1 supervisor is that seat's agent; a run without pinned seats falls back to the worker.
-    assert agent_name(team, {"slot_id": "default", "worker_id": "supervisor"}) == "default"
+    assert agent_name(team, {"slot_id": "agent", "worker_id": "supervisor"}) == "agent"
     assert agent_name(SolveConfig(), {"slot_id": None, "worker_id": "primary"}) == "primary"
 
 
-def test_other_workflows_keep_global_route_even_when_slots_configured(store):
+def test_assistants_take_the_first_pool_agent_never_the_solve_seats(store):
     config = slot_config("chat", "codex")
-    config.backend = BackendConfig(model="global-model")
-    run = Orchestrator(store).create(config, workflow=Workflow.FIND)
-    assert run.mode == "codex" and run.config["backend"]["model"] == "global-model"
+    config.backend = BackendConfig(model="pool-model")
+    run = Orchestrator(store).create(pooled(config), workflow=Workflow.FIND)
+    # Find names no agent, so it takes the first pool agent, not the first Solve seat (chat).
+    assert run.config["find"]["agent"] == "agent"
+    assert run.mode == "codex" and run.config["backend"]["model"] == "pool-model"
     # The Solve seats stay as written for a later Solve task; Find does not use them.
     assert [slot["id"] for slot in run.config["solve"]["agent_slots"]] == ["agent-1", "agent-2"]

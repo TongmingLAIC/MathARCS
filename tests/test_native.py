@@ -9,7 +9,7 @@ import time
 from uuid import UUID
 
 import pytest
-from agents import TeamBackend, fake_lean
+from agents import AGENT, TeamBackend, fake_lean, pooled
 from fake_app_server import PREAMBLE
 
 from matharcs.config import BackendConfig, Config
@@ -199,7 +199,8 @@ def native_config(tmp_path, monkeypatch):
     config.backend.codex_command = str(executable)
     config.budget.max_wall_time_minutes = 1
     config.budget.max_iterations = 2
-    return config
+    # Tasks run on the pool agent, a copy of this route: re-pool after editing the route.
+    return pooled(config)
 
 
 def commands(store, run):
@@ -273,6 +274,7 @@ def test_native_search_trace_is_recorded_without_certifying_the_source(store, na
 def test_native_resume_keeps_session_files_tools_and_usage(store, native_config):
     native_config.backend.model = "gpt-6-astra"
     native_config.backend.reasoning_effort = "max"
+    pooled(native_config)
     engine = Orchestrator(store)
     run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == State.PAUSED and run.iteration == 2
@@ -437,6 +439,7 @@ def test_interrupted_turn_preserves_all_visible_work_without_accepting_a_result(
 ):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "visible_then_slow")
     native_config.backend.native_turn_timeout_seconds = 1
+    pooled(native_config)
     engine = Orchestrator(store)
     run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
     assert run.state == State.PAUSED and not run.shortlist and not run.candidates
@@ -554,7 +557,7 @@ def test_no_silent_replacement_of_native_sessions(tmp_path, native_config, monke
 def test_workspace_symlink_cannot_redirect_harness_writes(store, workflow):
     backend = TeamBackend()
     engine = Orchestrator(store, backend)
-    run = engine.create(Config(), problem() if workflow == Workflow.SOLVE else None, workflow=workflow)
+    run = engine.create(pooled(Config()), problem() if workflow == Workflow.SOLVE else None, workflow=workflow)
     workspace = store.run_dir(run.id) / "workspace"
     workspace.mkdir()
     outside = store.root / "untouched.json"
@@ -599,6 +602,7 @@ def test_runtime_metadata_reports_actual_settings_only_from_matching_session(tmp
 def test_native_turn_limit_preserves_a_resumable_session(store, native_config, monkeypatch):
     monkeypatch.setenv("MATHARCS_NATIVE_FAKE", "slow")
     native_config.backend.native_turn_timeout_seconds = 0.4
+    pooled(native_config)
     engine = Orchestrator(store)
     started = time.monotonic()
     run = engine.drive(engine.create(native_config, workflow=Workflow.FIND).id)
@@ -690,10 +694,12 @@ def test_every_workflow_runs_codex_in_the_isolated_account(store, native_config,
     assert run.state == State.COMPLETED, run.last_error
     assert run.iteration == calls and len(commands(store, run)) == calls
     entries = [json.loads(line) for line in log.read_text().splitlines()]
-    isolated_home = store.root / ".matharcs" / "codex-home"
+    isolated_home = store.root / ".matharcs" / "codex-accounts" / AGENT
     # Version, login status and help probes precede each execution.
     assert len(entries) == 4 * calls
     assert all(entry["home"] == str(isolated_home) for entry in entries)
+    # The pool agent has its own login; the workspace's original one is never created or used.
+    assert not os.path.lexists(store.root / ".matharcs" / "codex-home")
     assert all(not entry["api_key_present"] for entry in entries)
     assert list((isolated_home / "sessions").glob("*.jsonl"))
     assert not (local_home / "sessions").exists()

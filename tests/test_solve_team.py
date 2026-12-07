@@ -74,6 +74,8 @@ class TeamBackend(agents.TeamBackend):
 def setup(store, backend, *, calls=8, parallel=2, mode="codex"):
     config = Config()
     config.backend.mode = mode
+    # The task names no agents, so its seats are sessions of the pool's agent on this route.
+    agents.pooled(config)
     config.solve.parallel_agents = parallel
     config.budget.max_iterations = calls
     engine = Orchestrator(store, backend)
@@ -91,7 +93,7 @@ def research(run):
 def test_parallel_cap_candidates_and_separate_supervisor_accounting(store):
     backend = TeamBackend(synchronize=True)
     engine, created = setup(store, backend)
-    assert [slot["id"] for slot in created.config["solve"]["agent_slots"]] == ["default", "default-2"]
+    assert [slot["id"] for slot in created.config["solve"]["agent_slots"]] == ["agent", "agent-2"]
     run = engine.drive(created.id)
     assert run.state == State.COMPLETED, run.last_error
     supervision = by(backend, "supervisor")
@@ -105,12 +107,12 @@ def test_parallel_cap_candidates_and_separate_supervisor_accounting(store):
     assert team.supervisor_usage.measured_calls == len(supervision)
     assert not team.active_attempts
     assert {worker.id: (worker.slot_id, worker.session_id, worker.turns) for worker in team.workers.values()} == {
-        "primary": ("default", "session-primary", 1),
-        "slot-default-2": ("default-2", "session-slot-default-2", 1),
+        "primary": ("agent", "session-primary", 1),
+        "slot-agent-2": ("agent-2", "session-slot-agent-2", 1),
     }
     assert team.supervisor_session_id == "session-supervisor" and run.native.solver_session_id is None
     assert {call["workspace"].relative_to(store.run_dir(run.id)).as_posix() for call in backend.calls} == {
-        "workspace", "solve-workspaces/slot-default-2", "solve-workspaces/supervisor"}
+        "workspace", "solve-workspaces/slot-agent-2", "solve-workspaces/supervisor"}
     messages = [m for m in SolveBoard(store, run.id).messages() if m["author"] != "supervisor"]
     assert len(messages) == 4
     assert all(m["standing"] == "unverified" for m in messages)
@@ -133,18 +135,18 @@ def test_regrouping_keeps_every_seat_and_its_conversation(store):
     assert "not accepted as solved" in run.stop_reason and "Purpose: closing" in backend.calls[-1]["prompt"]
     team = run.native.solve_team
     assert {worker.id: worker.slot_id for worker in team.workers.values()} == {
-        "primary": "default", "slot-default-2": "default-2"}
+        "primary": "agent", "slot-agent-2": "agent-2"}
     assert [group.id for group in team.groups] == ["algebra", "alternative"] and team.rounds >= 2
     for author in team.workers:
         sessions = [call["session"] for call in by(backend, author)]
         assert len(sessions) >= 2 and sessions == [None] + [f"session-{author}"] * (len(sessions) - 1)
     turns = research(run)
     assert {entry["group"] for entry in turns if entry["worker_id"] == "primary"} == {"algebra"}
-    assert [entry["group"] for entry in turns if entry["worker_id"] == "slot-default-2"][0] == "algebra"
+    assert [entry["group"] for entry in turns if entry["worker_id"] == "slot-agent-2"][0] == "algebra"
     # The second seat moved to the new group with its own conversation, not a fresh one.
-    moved = next(call for call in by(backend, "slot-default-2")
+    moved = next(call for call in by(backend, "slot-agent-2")
                  if "group: alternative; mode: critique" in call["prompt"])
-    assert moved["session"] == "session-slot-default-2" and "Challenge the assumption" in moved["prompt"]
+    assert moved["session"] == "session-slot-agent-2" and "Challenge the assumption" in moved["prompt"]
     assert "Attempt 1 returned" in by(backend, "supervisor")[1]["prompt"]
     assert len(run.candidates) == backend.research_turns == len(turns)
     assert run.usage.measured_calls == len(backend.calls) <= 10
@@ -164,7 +166,7 @@ def test_supervisor_plan_cannot_exceed_the_seat_cap(store):
     resumed = engine.resume(created.id)
     assert resumed.state == State.COMPLETED, resumed.last_error
     assert "exceeds the configured seat/group limits" in backend.calls[1]["prompt"]
-    assert backend.peak <= 2 and set(resumed.native.solve_team.workers) == {"primary", "slot-default-2"}
+    assert backend.peak <= 2 and set(resumed.native.solve_team.workers) == {"primary", "slot-agent-2"}
 
 
 def test_durable_peer_receipt_replays_without_repeating_or_double_charging(store, monkeypatch):
@@ -281,7 +283,7 @@ def test_parallel_activity_and_progress_are_visible_before_any_receipt_returns(s
     assert detail["activity"]["current"]["kind"] in {"search", "command"}
     assert {w["activity"]["current"]["kind"] for w in detail["team"]["workers"]} == {"search", "command"}
     assert {w["id"]: w["progress"]["text"] for w in detail["team"]["workers"]} == {
-        "primary": "Visible work by primary", "slot-default-2": "Visible work by slot-default-2"}
+        "primary": "Visible work by primary", "slot-agent-2": "Visible work by slot-agent-2"}
     archive = web.activity_archive(run.id).decode()
     assert '"search"' in archive and '"command"' in archive
     assert "PRIVATE_TOOL_INPUT" not in archive
@@ -293,6 +295,7 @@ def test_every_new_researcher_receives_the_selected_problem_dossier(store, mode)
 
     config = Config()
     config.backend.mode = mode
+    agents.pooled(config)
     config.budget.max_iterations = 8
     config.solve.parallel_agents = 2
     backend = TeamBackend()
@@ -306,7 +309,7 @@ def test_every_new_researcher_receives_the_selected_problem_dossier(store, mode)
     done = engine.drive(created.id)
     assert done.state == State.COMPLETED, done.last_error
     researchers = [call for call in backend.calls if call["author"] != "supervisor"]
-    assert {call["author"] for call in researchers} == {"primary", "slot-default-2"}
+    assert {call["author"] for call in researchers} == {"primary", "slot-agent-2"}
     for call in researchers:
         assert "user explicitly chose" in call["prompt"]
         if mode == "chat":
@@ -327,7 +330,7 @@ def test_single_seat_is_still_a_supervised_team(store):
     assert backend.peak == 1 and set(run.native.solve_team.workers) == {"primary"}
     assert run.native.solve_team.supervisor_usage.measured_calls == 2
     assert run.candidates[0].level == Level.TEAM_ACCEPTED
-    assert {entry["slot_id"] for entry in run.native.history} == {"default"}
+    assert {entry["slot_id"] for entry in run.native.history} == {"agent"}
 
 
 def test_native_nested_delegation_is_disabled_only_for_team_seats(store, monkeypatch):
@@ -385,7 +388,7 @@ def test_material_download_is_run_scoped_and_checks_the_frozen_hash(store):
     from test_web import serving
 
     engine, run = setup(store, TeamBackend())
-    other = engine.create(Config(), problem(), workflow=Workflow.SOLVE)
+    other = engine.create(agents.pooled(Config()), problem(), workflow=Workflow.SOLVE)
     board = SolveBoard(store, run.id)
     workspace = store.run_dir(run.id) / "workspace"
     atomic_write(workspace / "proof.md", "original proof")
@@ -414,30 +417,30 @@ def test_parallelism_is_a_bounded_integer(value):
 @pytest.mark.parametrize("seats", [0, 33])
 def test_a_browser_team_has_a_bounded_number_of_seats(seats):
     with pytest.raises(ValueError):
-        StartRequest(workflow="solve", statement=problem().statement, team={"agents": ["default"] * seats})
+        StartRequest(workflow="solve", statement=problem().statement, team={"agents": ["agent"] * seats})
 
 
 def test_web_team_is_chosen_per_task_and_resume_never_changes_it(store, monkeypatch):
     web = WebService(store.root)
-    monkeypatch.setattr(web, "config", Config)
+    monkeypatch.setattr(web, "config", lambda: agents.pooled(Config()))
     launches = []
     monkeypatch.setattr(web.jobs, "launch", lambda *args, **kwargs: launches.append((args, kwargs)))
     summary = web.start(StartRequest(workflow="solve", statement=problem().statement,
-                                     team={"agents": ["default"] * 4}))
+                                     team={"agents": ["agent"] * 4}))
     run = store.load(summary["id"])
     assert [seat["id"] for seat in summary["settings"]["team"]["seats"]] == [
-        "default", "default-2", "default-3", "default-4"]
+        "agent", "agent-2", "agent-3", "agent-4"]
     assert run.config["solve"]["parallel_agents"] == 4
     web.resume(run.id, ResumeRequest())
     assert launches[-1][1]["config"]["solve"]["parallel_agents"] == 4
     assert launches[-1][1]["config"]["solve"]["agent_slots"] == run.config["solve"]["agent_slots"]
     # A resume changes limits and direction only; there is no way to ask for other seats.
     with pytest.raises(ValueError):
-        ResumeRequest(team={"agents": ["default"] * 2})
+        ResumeRequest(team={"agents": ["agent"] * 2})
     assert store.load(run.id).config["solve"]["parallel_agents"] == 4
     assert Config().solve.parallel_agents is None  # The workspace default is untouched.
     with pytest.raises(ValueError, match="single assistant"):
-        StartRequest(workflow="find", team={"agents": ["default"] * 2})
+        StartRequest(workflow="find", team={"agents": ["agent"] * 2})
 
 
 def test_user_stop_joins_all_researchers_and_records_their_usage(store):
@@ -509,6 +512,7 @@ def test_parallel_time_limit_drains_both_researchers_into_one_closing_review(sto
     backend = BudgetExpiringBackend(complete=False)
     config = Config()
     config.backend.mode = mode
+    agents.pooled(config)
     config.solve.parallel_agents = 2
     config.budget.max_iterations = 10
     config.budget.max_wall_time_minutes = 0.01
@@ -531,7 +535,7 @@ def test_parallel_configuration_does_not_change_other_stages(store):
     from test_solve_continuation import ScriptedBackend
 
     backend = ScriptedBackend({"kind": "stop", "summary": "Stage concluded."})
-    config = Config()
+    config = agents.pooled(Config())
     config.solve.parallel_agents = 4
     engine = Orchestrator(store, backend)
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)

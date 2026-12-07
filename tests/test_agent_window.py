@@ -5,7 +5,7 @@ import os
 from contextlib import contextmanager
 
 import pytest
-from agents import STATEMENT, TeamBackend
+from agents import AGENT, STATEMENT, TeamBackend, pooled
 from test_web import serving
 
 from matharcs.config import load_config
@@ -19,10 +19,10 @@ from matharcs.web.service import WebService
 
 @pytest.fixture
 def solved(tmp_path):
-    store, config = Store(tmp_path), load_config(tmp_path)
+    store, config = Store(tmp_path), pooled(load_config(tmp_path))
     team = Orchestrator(store, TeamBackend())
     problem = Problem(id="identity", title="Identity", statement=STATEMENT)
-    run = team.drive(team.create(config, problem, workflow=Workflow.SOLVE, agents=["default", "default"]).id)
+    run = team.drive(team.create(config, problem, workflow=Workflow.SOLVE, agents=[AGENT, AGENT]).id)
     return store, run
 
 
@@ -132,16 +132,16 @@ def test_a_hosted_turn_keeps_every_call_and_shows_each_persons_message(tmp_path)
 
 
 def test_a_seat_that_has_not_worked_yet_has_a_window(tmp_path):
-    store, config = Store(tmp_path), load_config(tmp_path)
+    store, config = Store(tmp_path), pooled(load_config(tmp_path))
     team = Orchestrator(store, TeamBackend())
     problem = Problem(id="identity", title="Identity", statement=STATEMENT)
-    run = team.create(config, problem, workflow=Workflow.SOLVE, agents=["default", "default"])
+    run = team.create(config, problem, workflow=Workflow.SOLVE, agents=[AGENT, AGENT])
     windows = AgentWindows(store)
     seats = {seat["id"]: seat for seat in windows.seats(run.id)["seats"]}
-    assert set(seats) == {"primary", "slot-default-2", "supervisor"}
-    assert seats["slot-default-2"]["state"] == "idle" and seats["slot-default-2"]["turns"] == 0
+    assert set(seats) == {"primary", "slot-agent-2", "supervisor"}
+    assert seats["slot-agent-2"]["state"] == "idle" and seats["slot-agent-2"]["turns"] == 0
     # A message can wait there for its first prompt.
-    assert windows.send(run.id, "slot-default-2", "Start from small cases.")["seat"] == "slot-default-2"
+    assert windows.send(run.id, "slot-agent-2", "Start from small cases.")["seat"] == "slot-agent-2"
 
 
 def test_the_workspace_is_browsed_without_following_links_or_leaving_it(tmp_path, monkeypatch):

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from matharcs.config import BackendConfig, Config
+from matharcs.config import Config
 from matharcs.models import Workflow, digest
 from matharcs.providers.pool import team_summary
 
 # Bumped with the browser API, so a server left running by an earlier version is never
-# mistaken for this one: `serve` starts beside it, and --status/--stop ignore it.
-INSTANCE_PROTOCOL = 2
+# mistaken for this one: `serve` starts beside it, --status names it and --stop closes it, and
+# the page (core.js PROTOCOL), which such a server still serves from disk, sends it no change.
+INSTANCE_PROTOCOL = 4
 
 
 def workspace_defaults(config: Config) -> dict:
@@ -24,7 +25,6 @@ def workspace_defaults(config: Config) -> dict:
                 "board_review_interval_seconds": settings.board_review_interval_seconds}
 
     return {
-        "model_defaults": BackendConfig().model_dump(include={"model", "reasoning_effort"}),
         "budget_minutes": config.budget.max_wall_time_minutes,
         "max_iterations": config.budget.max_iterations,
         "full_budget": config.budget.solve_until_budget_exhausted,

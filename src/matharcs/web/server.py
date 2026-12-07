@@ -13,16 +13,15 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from pydantic import Field, ValidationError
 
-from matharcs.config import DEFAULT_AGENT
 from matharcs.formalize.artifacts import read_formal_artifact
 from matharcs.models import Model, validation_summary
 from matharcs.providers.catalog import ModelCatalog
-from matharcs.providers.pool import AgentRoster, DefaultAgent, task_backends
+from matharcs.providers.pool import task_backends
 from matharcs.web.account import AccountChangeRequest
 from matharcs.web.jobs import BusyError
 from matharcs.web.model_directory import codex_models
 from matharcs.web.network import LocalAccess
-from matharcs.web.pool import AgentConnections
+from matharcs.web.pool import AgentConnections, subscription
 from matharcs.web.service import ResumeRequest, StartRequest, workspace_key
 from matharcs.web.settings import INSTANCE_PROTOCOL
 
@@ -44,11 +43,7 @@ RUN_ROUTE = re.compile(r"/api/runs/(run-[a-f0-9]{12})(?:/(resume|stop|report|art
 SEAT_ROUTE = re.compile(r"/api/runs/(run-[a-f0-9]{12})/seats(?:/([a-z0-9][a-z0-9_.-]{0,99})(?:/(events|files|messages))?)?")
 AGENT_ROUTE = re.compile(r"/api/agents/([a-z][a-z0-9_-]{0,63})/account(?:/(login|switch|logout|cancel))?")
 AGENT_TEST = re.compile(r"/api/agents/([a-z][a-z0-9_-]{0,63})/test")
-
-
-class DefaultEdits(Model):
-    # None returns the default agent to config.yaml's backend section.
-    edits: DefaultAgent | None
+AGENT_USAGE = re.compile(r"/api/agents/([a-z][a-z0-9_-]{0,63})/usage")
 
 
 class SeatMessage(Model):
@@ -64,6 +59,7 @@ class LocalServer(ThreadingHTTPServer):
         self.access = access or LocalAccess()
         self.csrf_token = secrets.token_urlsafe(32)
         self.agents = AgentConnections(lambda: self.service)
+        # The Codex catalog runs config.yaml backend's command in a login-free home.
         self.catalog = ModelCatalog(
             lambda: self.service.config(),
             lambda: codex_models(
@@ -169,7 +165,10 @@ class Handler(BaseHTTPRequestHandler):
                 "access": self.server.access.identity(),
             })
         elif path == "/api/bootstrap":
-            self.respond(200, {**self.server.service.bootstrap(), "csrf_token": self.server.csrf_token})
+            # The page compares the protocol with its own: a server left running by another
+            # version still serves the current page files, which must not send it changes.
+            self.respond(200, {**self.server.service.bootstrap(), "csrf_token": self.server.csrf_token,
+                               "protocol": INSTANCE_PROTOCOL})
         elif path == "/api/agents":
             self.respond(200, {**self.server.agents.public(), "csrf_token": self.server.csrf_token})
         elif match := AGENT_ROUTE.fullmatch(path):
@@ -178,6 +177,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(405, {"error": "Use POST for agent account actions"})
             else:
                 self.respond(200, self.server.agents.operate(self.server.agents.backend(identifier)))
+        elif AGENT_USAGE.fullmatch(path):
+            self.respond(405, {"error": "Use POST: reading usage asks OpenAI"})
         elif path == "/api/models":
             query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             if set(query) - {"provider", "refresh", "codex_auth", "codex_api_key_env"} or any(len(v) != 1 for v in query.values()):
@@ -354,16 +355,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(202, self.server.service.start(
                     StartRequest.model_validate(data), ensure_ready=self.server.ensure_ready,
                 ))
-        elif path == "/api/agents/default":
-            request = DefaultEdits.model_validate(data)
-            with self.server.mutation_lock:
-                result = self.server.agents.save_default(request.edits)
-                self.server.catalog.clear()
-                self.respond(200, {**result, "csrf_token": self.server.csrf_token})
         elif path == "/api/agents":
-            roster = AgentRoster.model_validate(data)
             with self.server.mutation_lock:
-                result = self.server.agents.save(roster)
+                result = self.server.agents.save(data)
+                # A new key variable name must be blanked in the catalog's process too.
                 self.server.catalog.clear()
                 self.respond(200, {**result, "csrf_token": self.server.csrf_token})
         elif match := AGENT_TEST.fullmatch(path):
@@ -371,6 +366,11 @@ class Handler(BaseHTTPRequestHandler):
             # One real request to the provider: slow, and it changes nothing here, so it
             # does not hold the mutation lock.
             self.respond(200, self.server.agents.test(match.group(1)))
+        elif match := AGENT_USAGE.fullmatch(path):
+            Model.model_validate(data)
+            # Asks OpenAI for this login's usage, never a model: it changes nothing here, so it
+            # does not hold the mutation lock.
+            self.respond(200, self.server.agents.usage(match.group(1)))
         elif match := AGENT_ROUTE.fullmatch(path):
             identifier, action = match.groups()
             if not action:
@@ -382,12 +382,11 @@ class Handler(BaseHTTPRequestHandler):
                 Model.model_validate(data)
             with self.server.mutation_lock:
                 backend = self.server.agents.backend(identifier)
-                if action in {"switch", "logout"}:
+                # Only a ChatGPT login can be in use; any other agent is refused as having none.
+                if action in {"switch", "logout"} and subscription(backend):
                     self.server.service.ensure_account_change_allowed(backend.codex_identity)
-                result = self.server.agents.operate(backend, action)
-                if identifier == DEFAULT_AGENT:
-                    self.server.catalog.clear()
-                self.respond(200, result)
+                # The catalog reads no login, so no account action changes it.
+                self.respond(200, self.server.agents.operate(backend, action))
         elif (match := SEAT_ROUTE.fullmatch(path)) and match.group(3) == "messages":
             # Read by the run's own campaign; sending one changes no run state here.
             request = SeatMessage.model_validate(data)

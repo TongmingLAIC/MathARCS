@@ -93,4 +93,8 @@ def known_credential_env_names(root: Path, config=None) -> set[str]:
     for agent in [*(roster.get("agents") or []), *(roster.get("slots") or [])]:
         if isinstance(agent, Mapping):
             connection(agent.get("backend"))
+    # Settings an earlier version kept for its built-in agent, carried forward unread.
+    legacy = roster.get("default")
+    if isinstance(legacy, Mapping):
+        connection(legacy.get("backend"))
     return names

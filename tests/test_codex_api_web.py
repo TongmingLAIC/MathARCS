@@ -5,6 +5,7 @@ import sys
 
 import pytest
 import yaml
+from agents import AGENT, pooled
 from test_agent_pool_web import FakeAccount, agent, save_roster
 from test_web import serving
 
@@ -43,7 +44,8 @@ else:
     config = Config()
     config.backend.codex_command = str(executable)
     config.backend.model = "test-api-model"
-    write_config(tmp_path, config)
+    # The pool: config.yaml's `agent`, a ChatGPT-login Codex agent on this command.
+    write_config(tmp_path, pooled(config))
     service = WebService(tmp_path)
     launches = []
     monkeypatch.setattr(service.jobs, "launch", lambda *args, **kwargs: launches.append((args, kwargs)))
@@ -58,11 +60,11 @@ def api_agent(service, identifier="api-native"):
 
 
 def use_api_key_by_default(service):
-    """The workspace's own `default` agent bills the selected API key instead of a login."""
+    """The pool's own agent, the one a task takes when it names none, bills the selected API key."""
     config = service.config()
     config.backend.codex_auth = "api_key"
     config.backend.codex_api_key_env = "SELECTED_CODEX_KEY"
-    write_config(service.store.root, config)
+    write_config(service.store.root, pooled(config))
 
 
 def no_account_rpc(*args, **kwargs):
@@ -74,15 +76,16 @@ def test_main_codex_api_agent_and_readiness_skip_subscription(api_web):
     use_api_key_by_default(service)
     with serving(service) as (client, server):
         server.agents.account_factory = no_account_rpc
-        default, = client.get("/api/bootstrap").json()["pool"]
-        assert (default["kind"], default["codex_auth"], default["account"]) == ("codex-api", "api_key", None)
-        assert (default["api_key_env"], default["api_key_configured"]) == ("SELECTED_CODEX_KEY", True)
+        listed, = client.get("/api/bootstrap").json()["pool"]
+        assert (listed["id"], listed["kind"], listed["codex_auth"], listed["account"]) == (
+            AGENT, "codex-api", "api_key", None)
+        assert (listed["api_key_env"], listed["api_key_configured"]) == ("SELECTED_CODEX_KEY", True)
         response = client.post("/api/runs", json={
             "workflow": "solve", "statement": "Synthetic API-auth task",
         }, headers={"X-MathARCS-Token": server.csrf_token})
         assert response.status_code == 202, response.text
         seat, = response.json()["settings"]["team"]["seats"]
-        assert (seat["agent"], seat["mode"], seat["codex_auth"]) == ("default", "codex", "api_key")
+        assert (seat["agent"], seat["mode"], seat["codex_auth"]) == (AGENT, "codex", "api_key")
         assert "synthetic-selected-api-secret" not in response.text
         run = service.store.load(response.json()["id"])
         assert run.config["backend"]["codex_api_key_env"] == "SELECTED_CODEX_KEY"
@@ -119,7 +122,7 @@ def test_api_admission_fails_before_saving_inputs_without_fallback(api_web, monk
     request = {"workflow": "solve", "statement": "Do not save this input"}
     if pool:
         save_roster(service.store.root, [api_agent(service)])
-        request["team"] = {"agents": ["default", "api-native"]}
+        request["team"] = {"agents": [AGENT, "api-native"]}
     with serving(service) as (client, server):
         # Refusing the API route never falls back to a subscription login instead.
         server.agents.account_factory = no_account_rpc if not pool or issue != "missing_key" else FakeAccount
@@ -128,10 +131,13 @@ def test_api_admission_fails_before_saving_inputs_without_fallback(api_web, monk
         assert response.status_code == 400, response.text
         if issue == "missing_key":
             assert "SELECTED_CODEX_KEY" in response.json()["error"]
-            assert response.json()["error"].startswith("Agent api-native: " if pool else "Agent default: ")
+            assert response.json()["error"].startswith("Agent api-native: " if pool else f"Agent {AGENT}: ")
         else:
             assert "allow_api_billing" in response.json()["error"]
             assert client.get("/api/bootstrap").json()["defaults"]["allow_api_billing"] is False
+        # A task that named no team took the pool's first agent, and the refusal says so.
+        assert response.json()["error"].endswith(
+            f"No agent was named, so this task took {AGENT}, the first agent in the pool.") is (not pool)
         assert "synthetic-default-api-secret" not in response.text
         assert "synthetic-selected-api-secret" not in response.text
     assert not launches and not service.store.list_runs() and not service.store.list_problems()
@@ -148,12 +154,12 @@ def test_subscription_agents_are_unaffected_by_refused_api_billing(api_web):
         headers = {"X-MathARCS-Token": server.csrf_token}
         allowed = client.post("/api/runs", json={
             "workflow": "solve", "statement": "Subscription only",
-            "team": {"agents": ["default", "subscription"]}}, headers=headers)
+            "team": {"agents": [AGENT, "subscription"]}}, headers=headers)
         assert allowed.status_code == 202, allowed.text
         # A dedicated supervisor that bills an API key is refused like a seat would be.
         refused = client.post("/api/runs", json={
             "workflow": "solve", "statement": "Subscription seats, API supervisor",
-            "team": {"agents": ["default"], "supervisor": "api-native"}}, headers=headers)
+            "team": {"agents": [AGENT], "supervisor": "api-native"}}, headers=headers)
         assert refused.status_code == 400 and "allow_api_billing" in refused.json()["error"]
         for workflow in ("find", "organize"):
             body = {"workflow": workflow, "agent": "api-native"}

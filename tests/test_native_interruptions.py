@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta
 
 import pytest
+from agents import pooled
 
 from matharcs.config import Config
 from matharcs.models import State, Workflow, now
@@ -44,7 +45,7 @@ def test_interrupt_reason_uses_task_state_without_masking_errors(
                 session_id="fixture_session", usage={"input_tokens": 12, "output_tokens": 3},
             )
 
-    config = Config()
+    config = pooled(Config())
     config.budget.max_wall_time_minutes = 1
     engine = Orchestrator(store, ScriptedBackend())
     run = engine.create(config, workflow=Workflow.FIND)
@@ -81,6 +82,7 @@ def test_exhausted_pending_chat_keeps_response_recovery_and_unsettled_usage(stor
 
     config = Config()
     config.backend.mode = "chat"
+    pooled(config)  # Seated after the switch: the pool agent is a Responses API agent.
     config.budget.max_wall_time_minutes = 1
     engine = Orchestrator(store, PendingBackend())
     run = engine.drive(engine.create(config, workflow=Workflow.FIND).id)
@@ -106,7 +108,7 @@ def test_recovered_interruption_is_consumed_once_and_continues_same_session(stor
             return BackendResult(BackendStatus.RATE_LIMITED, error="Next invocation quota", invoked=True)
 
     engine = Orchestrator(store, NextBackend())
-    run = engine.create(Config(), workflow=Workflow.FIND)
+    run = engine.create(pooled(Config()), workflow=Workflow.FIND)
     runner = NativeRunner(engine)
     runner.prepare(run, Config())
     run.native.solver_session_id = "fixture_preserved_session"

@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
-from agents import TeamBackend, fake_lean
+from agents import TeamBackend, fake_lean, pooled
 
 from matharcs.config import Config
 from matharcs.models import CandidateInput, Level, Phase, Problem, State, Workflow, now
@@ -121,7 +121,7 @@ def research(run):
 def organizable(store):
     """A saved Solve task with one submitted result, without any model call."""
     engine = Orchestrator(store)
-    source = engine.create(Config(), problem(), workflow=Workflow.SOLVE)
+    source = engine.create(pooled(Config()), problem(), workflow=Workflow.SOLVE)
     engine._candidate(source, CandidateInput.model_validate(candidate()["candidate"]))
     store.save(source, "test_saved_result")
     return source
@@ -140,7 +140,7 @@ def test_only_an_explicit_complete_claim_without_gaps_can_finish_solve(
     store, scope, obligations, conclude,
 ):
     backend = ScriptedBackend(candidate(scope, conclude=conclude, obligations=obligations))
-    config = Config()
+    config = pooled(Config())
     # The plan, the scripted attempt, its review, and the call reserved for a closing review.
     config.budget.max_iterations = 4
     engine = Orchestrator(store, backend)
@@ -176,7 +176,7 @@ def test_only_an_explicit_complete_claim_without_gaps_can_finish_solve(
 def test_supervisor_cannot_accept_a_result_its_author_did_not_claim_complete(store, scope, obligations):
     backend = ScriptedBackend(candidate(scope, obligations=obligations), eager=True)
     engine = Orchestrator(store, backend)
-    run = engine.drive(engine.create(Config(), problem(), workflow=Workflow.SOLVE).id)
+    run = engine.drive(engine.create(pooled(Config()), problem(), workflow=Workflow.SOLVE).id)
     assert run.state == State.PAUSED
     assert "A partial or conditional result cannot be accepted as the full result" in run.last_error
     campaign = run.native.solve_team.campaign
@@ -196,7 +196,7 @@ def test_partial_then_complete_keeps_the_session_and_immutable_candidate(store):
 
     backend = ScriptedBackend(candidate(), candidate("COMPLETE"), on_call=inspect_first_candidate)
     engine = Orchestrator(store, backend)
-    created = engine.create(Config(), problem(), workflow=Workflow.SOLVE)
+    created = engine.create(pooled(Config()), problem(), workflow=Workflow.SOLVE)
     run = engine.drive(created.id)
 
     assert run.state == State.COMPLETED, run.last_error
@@ -220,7 +220,7 @@ def test_partial_then_complete_keeps_the_session_and_immutable_candidate(store):
 def test_budget_expiry_preserves_partial_without_another_research_turn(store, monkeypatch):
     advance = clock(monkeypatch)
     backend = ScriptedBackend(candidate(), on_call=lambda _: advance(61))
-    config = Config()
+    config = pooled(Config())
     config.budget.max_wall_time_minutes = 1
     engine = Orchestrator(store, backend)
     run = engine.drive(engine.create(config, problem(), workflow=Workflow.SOLVE).id)
@@ -239,7 +239,7 @@ def test_budget_expiry_preserves_partial_without_another_research_turn(store, mo
 def test_resume_uses_remaining_cumulative_time_and_same_session(store, monkeypatch):
     advance = clock(monkeypatch)
     backend = ScriptedBackend(candidate(), candidate(), on_call=lambda index: advance(20 if index == 0 else 45))
-    config = Config()
+    config = pooled(Config())
     config.budget.max_wall_time_minutes = 1
     config.budget.max_input_tokens = 24  # The plan and one research turn.
     engine = Orchestrator(store, backend)
@@ -266,7 +266,7 @@ def test_resume_uses_remaining_cumulative_time_and_same_session(store, monkeypat
 def test_model_stop_during_solve_is_progress_in_the_same_session(store):
     backend = ScriptedBackend({"kind": "stop", "summary": "I have not solved it yet."}, candidate("COMPLETE"))
     engine = Orchestrator(store, backend)
-    run = engine.drive(engine.create(Config(), problem(), workflow=Workflow.SOLVE).id)
+    run = engine.drive(engine.create(pooled(Config()), problem(), workflow=Workflow.SOLVE).id)
     assert run.state == State.COMPLETED, run.last_error
     assert [call["session"] for call in backend.calls] == [None, "test-solve-session"]
     assert research(run)[0]["milestone"]["kind"] == "stop"
@@ -281,7 +281,7 @@ def test_model_stop_during_solve_is_progress_in_the_same_session(store):
 def test_model_stop_in_other_workflows_retains_its_existing_meaning(store, workflow):
     backend = ScriptedBackend({"kind": "stop", "summary": "Explicit stage conclusion."})
     engine = Orchestrator(store, backend)
-    run = engine.drive(assistant_task(store, engine, Config(), workflow).id)
+    run = engine.drive(assistant_task(store, engine, pooled(Config()), workflow).id)
     assert run.state == State.COMPLETED
     assert run.stop_reason == "Explicit stage conclusion."
     assert len(backend.calls) == 1 and not backend.supervision
@@ -296,7 +296,7 @@ def test_real_user_stop_takes_precedence_over_budget_after_partial_save(store, m
         advance(61)
 
     backend = ScriptedBackend(candidate(), on_call=request_stop)
-    config = Config()
+    config = pooled(Config())
     config.budget.max_wall_time_minutes = 1
     engine = Orchestrator(store, backend)
     created = engine.create(config, problem(), workflow=Workflow.SOLVE)
@@ -330,7 +330,7 @@ def test_full_solve_budget_keeps_researching_after_acceptance_until_time_expires
         {"kind": "progress", "summary": "Checked an additional endpoint without changing the claim."},
         on_call=track_progress,
     )
-    config = Config()
+    config = pooled(Config())
     config.budget.solve_until_budget_exhausted = True
     config.budget.max_wall_time_minutes = 1
     engine = Orchestrator(store, backend)
@@ -367,7 +367,7 @@ def test_enabling_full_solve_budget_on_resume_keeps_elapsed_time_and_saved_sessi
         {"kind": "stop", "summary": "No additional gap found in this route."},
         on_call=lambda index: advance([20, 20, 25][index]),
     )
-    config = Config()
+    config = pooled(Config())
     config.budget.max_wall_time_minutes = 1
     config.budget.max_input_tokens = 24  # The plan and one research turn.
     engine = Orchestrator(store, backend)
@@ -406,7 +406,7 @@ def test_user_stop_still_cancels_full_budget_after_complete_checkpoint(store, mo
         advance(10)
 
     backend = ScriptedBackend(candidate("COMPLETE"), on_call=stop)
-    config = Config()
+    config = pooled(Config())
     config.budget.solve_until_budget_exhausted = True
     config.budget.max_wall_time_minutes = 1
     engine = Orchestrator(store, backend)
@@ -427,7 +427,7 @@ def test_user_stop_still_cancels_full_budget_after_complete_checkpoint(store, mo
 ])
 def test_full_solve_budget_does_not_override_other_resource_limits(store, field, limit, reason):
     backend = ScriptedBackend(candidate("COMPLETE"))
-    config = Config()
+    config = pooled(Config())
     config.budget.solve_until_budget_exhausted = True
     setattr(config.budget, field, limit)  # Reached by the plan and the first research turn.
     engine = Orchestrator(store, backend)
@@ -445,7 +445,7 @@ def test_unknown_usage_stops_a_token_limited_team_before_any_further_call(store)
             return replace(super().supervise(*args), usage={})
 
     backend = Unmetered(candidate("COMPLETE"))
-    config = Config()
+    config = pooled(Config())
     config.budget.max_input_tokens = 1000
     engine = Orchestrator(store, backend)
     run = engine.drive(engine.create(config, problem(), workflow=Workflow.SOLVE).id)
@@ -456,7 +456,7 @@ def test_unknown_usage_stops_a_token_limited_team_before_any_further_call(store)
 
 def test_full_solve_budget_does_not_exceed_the_call_budget(store):
     backend = ScriptedBackend(candidate("COMPLETE"))
-    config = Config()
+    config = pooled(Config())
     config.budget.solve_until_budget_exhausted = True
     config.budget.max_iterations = 4
     engine = Orchestrator(store, backend)
@@ -488,12 +488,12 @@ def test_full_solve_budget_preserves_provider_interruptions_without_retrying(sto
             return BackendResult(status, invoked=True, error="Scripted provider interruption")
 
     backend = Interrupted()
-    config = Config()
+    config = pooled(Config())
     config.budget.solve_until_budget_exhausted = True
     engine = Orchestrator(store, backend)
     result = engine.drive(engine.create(config, problem(), workflow=Workflow.SOLVE).id)
 
-    assert result.state == state and result.last_error == "Agent default: Scripted provider interruption"
+    assert result.state == state and result.last_error == "Agent agent: Scripted provider interruption"
     assert result.stop_reason == result.last_error and len(calls) == 1
     assert not result.candidates and result.native.pending_result is None
     assert not result.native.solve_team.active_attempts and len(backend.supervision) == 1
@@ -503,7 +503,7 @@ def test_full_solve_budget_preserves_provider_interruptions_without_retrying(sto
 @pytest.mark.parametrize("workflow", [Workflow.FIND, Workflow.ORGANIZE])
 def test_full_solve_budget_is_not_applied_to_the_assistants(store, workflow):
     backend = ScriptedBackend({"kind": "stop", "summary": "Stage finished honestly."})
-    config = Config()
+    config = pooled(Config())
     config.budget.solve_until_budget_exhausted = True
     engine = Orchestrator(store, backend)
     result = engine.drive(assistant_task(store, engine, config, workflow).id)
@@ -515,7 +515,7 @@ def test_full_solve_budget_is_not_applied_to_the_assistants(store, workflow):
 def test_full_solve_budget_does_not_keep_formalize_running_after_acceptance(store, monkeypatch):
     fake_lean(monkeypatch)
     backend = TeamBackend()
-    config = Config()
+    config = pooled(Config())
     config.budget.solve_until_budget_exhausted = True
     engine = Orchestrator(store, backend)
     result = engine.drive(engine.formalize(config, problem=problem(), proof="By definition.").id)

@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from agents import pooled
 
 from matharcs.config import Config
 from matharcs.models import State, Workflow
@@ -32,7 +33,7 @@ def test_resume_clears_stale_error_before_next_invocation_and_keeps_history(stor
             return BackendResult(BackendStatus.FAILED, error="New provider failure", invoked=True)
 
     engine = Orchestrator(store, ScriptedBackend())
-    run = engine.create(Config(), workflow=Workflow.FIND)
+    run = engine.create(pooled(Config()), workflow=Workflow.FIND)
     paused = engine.drive(run.id)
     assert paused.state == state
     assert paused.last_error == "Previous invocation failed"
@@ -67,6 +68,7 @@ def test_pending_chat_resume_retains_recovery_and_replaces_current_error(store):
 
     config = Config()
     config.backend.mode = "chat"
+    pooled(config)  # The pool agent is a Responses API agent.
     engine = Orchestrator(store, PendingBackend())
     run = engine.create(config, workflow=Workflow.FIND)
     paused = engine.drive(run.id)

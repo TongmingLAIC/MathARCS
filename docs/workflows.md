@@ -194,9 +194,9 @@ per agent (`metrics.json`) and an outcome sentence that the controller writes fr
 evidence. To compare configurations, change one thing at a time:
 
 ```bash
-matharcs solve --problem P --agents default                 --budget-time 1h
-matharcs solve --problem P --agents default,default,default --budget-time 1h
-python scripts/compare_teams.py --problem P --team default --team default,default --minutes 60
+matharcs solve --problem P --agents codex-a                 --budget-time 1h
+matharcs solve --problem P --agents codex-a,codex-a,codex-a --budget-time 1h
+python scripts/compare_teams.py --problem P --team codex-a --team codex-a,codex-a --minutes 60
 ```
 
 Counts and timings are observations, not a score of mathematical ability.

@@ -14,7 +14,7 @@ from matharcs.formalize import lean
 from matharcs.models import Problem, Reference, digest, uid
 from matharcs.providers.chat import ChatBackend
 from matharcs.providers.codex import NativeWorkBackend
-from matharcs.providers.pool import AgentPool
+from matharcs.providers.pool import AgentPool, AgentRosterStore, legacy_default_view
 from matharcs.providers.registry import isolate_credentials
 from matharcs.storage.core import atomic_write, json_text
 from matharcs.tooling.execution import python_exec
@@ -22,13 +22,11 @@ from matharcs.tooling.sources import WebTools
 
 STARTER_CONFIG = """\
 # MathARCS workspace configuration. Every key is optional; see config.example.yaml.
-backend:            # the built-in `default` agent
+# Agents: `matharcs agents add <id>`, then `matharcs agents login <id>` (or the Agent pool page).
+# A task that names no agent uses the first one in the pool.
+backend:            # the settings a new agent starts from; not an agent itself
   mode: codex       # codex (official Codex agent) or chat (Responses API)
   codex_auth: chatgpt
-solve:
-  agents: [default]   # team seats; repeat an id for parallel sessions, add pool agents freely
-formalize:
-  agents: [default]
 budget:
   max_wall_time_minutes: 180
 """
@@ -39,8 +37,8 @@ def diagnostics(store, config):
     agents = {}
     pool = AgentPool.load(store.root, config)
     for identifier in pool.ids():
-        backend = pool.get(identifier).backend
         try:
+            backend = pool.get(identifier).backend
             if backend.mode == "chat":
                 agents[identifier] = ChatBackend(backend).check()
             else:
@@ -50,6 +48,10 @@ def diagnostics(store, config):
                 agents[identifier].pop("executable", None)
         except Exception as error:
             agents[identifier] = {"available": False, "reason": str(error)}
+    notes = [pool.empty_message()] if not agents else []
+    legacy = legacy_default_view(AgentRosterStore(store.root).legacy_default())
+    if legacy:
+        notes.append(legacy["message"])
     with tempfile.TemporaryDirectory(dir=store.internal) as temp:
         isolation = python_exec("print('isolation ready')", Path(temp), config.tools)
     return {
@@ -57,6 +59,7 @@ def diagnostics(store, config):
         "database": str(store.db_path),
         "agents": agents,
         "agents_scope": "Checked on this machine only. `matharcs agents test` asks each provider for one reply.",
+        **({"notes": notes} if notes else {}),
         "lean_check": lean.preflight(config.formalize.lean, store.root),
         "source_fetch_isolation": isolation["status"],
         "bubblewrap": bool(shutil.which("bwrap")),

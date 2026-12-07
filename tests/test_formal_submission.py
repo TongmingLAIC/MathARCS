@@ -5,7 +5,7 @@ import json
 import shutil
 
 import pytest
-from agents import STATEMENT, TeamBackend
+from agents import STATEMENT, TeamBackend, pooled
 
 from matharcs.config import Config
 from matharcs.formalize import source as formal_source
@@ -222,7 +222,7 @@ def scripted_config(iterations=10):
     config.budget.max_wall_time_minutes = 1
     config.budget.max_iterations = iterations
     config.formalize.lean.required = False
-    return config
+    return pooled(config)
 
 
 def problem():

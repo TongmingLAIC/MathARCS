@@ -1,4 +1,4 @@
-from agents import STATEMENT, TeamBackend
+from agents import AGENT, STATEMENT, TeamBackend, pooled
 
 from matharcs.config import Config
 from matharcs.models import Problem, Workflow
@@ -11,7 +11,7 @@ def problem():
 
 
 def test_measurements_distinguish_missing_handoffs_and_unknown_history(store):
-    run = Orchestrator(store).create(Config(), problem(), workflow=Workflow.SOLVE)
+    run = Orchestrator(store).create(pooled(Config()), problem(), workflow=Workflow.SOLVE)
     usage = {"input_tokens": 100, "output_tokens": 20}
     run.native.history = [
         {"role": "find", "status": "COMPLETED", "mode": "codex"},
@@ -24,10 +24,10 @@ def test_measurements_distinguish_missing_handoffs_and_unknown_history(store):
             "invocation_seconds": 12.25,
             "usage": usage,
         },
-        {"role": "research", "phase": "SOLVE", "worker_id": "primary", "slot_id": "default", "model": "model-a",
+        {"role": "research", "phase": "SOLVE", "worker_id": "primary", "slot_id": "agent", "model": "model-a",
          "status": "COMPLETED", "mode": "codex", "milestone": {"kind": "candidate"},
          "invocation_seconds": 3.5, "usage": usage},
-        {"role": "research", "phase": "SOLVE", "worker_id": "slot-default-2", "slot_id": "default-2",
+        {"role": "research", "phase": "SOLVE", "worker_id": "slot-agent-2", "slot_id": "agent-2",
          "status": "COMPLETED", "mode": "chat"},
         {"role": "supervision", "phase": "SOLVE", "worker_id": "supervisor", "status": "INTERRUPTED", "mode": "chat"},
         {
@@ -63,10 +63,10 @@ def test_measurements_distinguish_missing_handoffs_and_unknown_history(store):
         "milestones": {"candidate": 1},
     }
     agents = metrics["agents"]
-    assert set(agents) == {"find", "primary", "slot-default-2", "supervisor"}
+    assert set(agents) == {"find", "primary", "slot-agent-2", "supervisor"}
     assert (agents["primary"]["role"], agents["primary"]["seat"], agents["primary"]["model"]) == (
-        "research", "default", "model-a")
-    assert agents["slot-default-2"]["handoff_errors"] == agents["slot-default-2"]["unmeasured_returns"] == 1
+        "research", "agent", "model-a")
+    assert agents["slot-agent-2"]["handoff_errors"] == agents["slot-agent-2"]["unmeasured_returns"] == 1
     assert (agents["supervisor"]["returns"], agents["supervisor"]["completed"],
             agents["supervisor"]["handoff_errors"]) == (2, 1, 0)
     assert metrics["candidates"] == 0 and metrics["accepted_candidate_id"] is None
@@ -88,7 +88,7 @@ def test_metrics_of_a_supervised_run_record_levels_reviews_and_usage(store, conf
     assert metrics["stages"]["SOLVE"]["handoff_errors"] == 0
     assert {name: (agent["role"], agent["returns"]) for name, agent in metrics["agents"].items()} == {
         "supervisor": ("supervision", 2), "primary": ("research", 1)}
-    assert metrics["agents"]["primary"]["seat"] == "default"
+    assert metrics["agents"]["primary"]["seat"] == "agent"
     assert metrics["usage"]["input_tokens"] == 30 and metrics["supervisor_usage"]["input_tokens"] == 20
     assert run.id not in str(metrics)
 
@@ -97,10 +97,10 @@ def test_each_submission_is_attributed_to_the_seat_that_made_it(store, config):
     """An experiment record says who submitted what, so seats and their agents can be compared."""
     engine = Orchestrator(store, TeamBackend(agents=2))
     run = engine.drive(engine.create(config, problem(), workflow=Workflow.SOLVE,
-                                     agents=["default", "default"]).id)
+                                     agents=[AGENT, AGENT]).id)
     authors = run_metrics(run)["candidate_authors"]
     assert sorted(authors) == sorted(c.id for c in run.candidates) and len(authors) == 2
-    assert sorted(a["seat"] for a in authors.values()) == ["default", "default-2"]
+    assert sorted(a["seat"] for a in authors.values()) == ["agent", "agent-2"]
     assert {a["group"] for a in authors.values()} == {"algebra"}
     record = (store.run_dir(run.id) / "report.md").read_text()
     for candidate in run.candidates:

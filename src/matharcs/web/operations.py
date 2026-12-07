@@ -6,7 +6,8 @@ from typing import Callable
 
 from matharcs.config import Config
 from matharcs.models import Run, Workflow
-from matharcs.providers.pool import AgentPool, assign, task_backends
+from matharcs.providers.identity import CodexIdentity
+from matharcs.providers.pool import AgentPool, assign, busy_login, implicit_agent, implicit_errors
 from matharcs.runtime.orchestrator import Orchestrator, problem_from_text
 from matharcs.solve.lifecycle import finished
 from matharcs.storage.core import Store
@@ -42,8 +43,12 @@ class WorkflowOperations:
             selection["agent"] = request.agent
         if ensure_ready is not None:
             # Refuse an unready task before persisting inputs or launching a worker.
-            pinned = assign(config, flow, AgentPool.load(self.store.root, config), **selection)
-            ensure_ready(pinned, flow)
+            pool = AgentPool.load(self.store.root, config)
+            pinned = assign(config, flow, pool, **selection)
+            implicit = implicit_agent(config, flow, pool, agents=selection.get("agents"),
+                                      agent=selection.get("agent"))
+            with implicit_errors(implicit, flow):
+                ensure_ready(pinned, flow)
         engine = Orchestrator(self.store)
         if flow != "organize":
             selection["direction"] = request.instructions
@@ -116,15 +121,10 @@ class WorkflowOperations:
         return Orchestrator(self.store).stop(run_id)
 
     def ensure_account_change_allowed(self, identity=None):
-        """A login cannot change under a running task that uses that account namespace."""
-        for run in self.store.list_runs():
-            used = any(
-                backend.mode == "codex" and backend.codex_auth == "chatgpt"
-                and backend.codex_identity == identity
-                for backend in task_backends(Config.model_validate(run.config), run.workflow)
+        """A login cannot change under a running task that signs in from the same directory."""
+        home = CodexIdentity(self.store.root, identity).home
+        if busy_login(self.store.list_runs(), home, self.store.root, self.jobs.running):
+            raise BusyError(
+                "Stop the active tasks that use this account before switching or signing out. "
+                "Wait for their workers to finish stopping, then retry."
             )
-            if used and self.jobs.running(run.id):
-                raise BusyError(
-                    "Stop the active tasks that use this account before switching or signing out. "
-                    "Wait for their workers to finish stopping, then retry."
-                )

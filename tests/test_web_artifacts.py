@@ -1,7 +1,7 @@
 """Lean artifact visibility does not imply formal verification."""
 
 import pytest
-from agents import PASSING
+from agents import PASSING, pooled
 from test_web import serving
 
 from matharcs.config import Config
@@ -33,7 +33,7 @@ def test_lists_only_sources_and_project_files(tmp_path):
     write(tmp_path, "workspace/formal/Proof.lean")
     write(tmp_path, "workspace/formal/lean-toolchain", "leanprover/lean4:v4.35.0\n")
     write(tmp_path, "workspace/formal/lakefile.toml", 'name = "proof"\n')
-    write(tmp_path, "solve-workspaces/slot-default-2/Check.lean")
+    write(tmp_path, "solve-workspaces/slot-agent-2/Check.lean")
     for excluded in ("workspace/.lake/packages/mathlib/Mathlib/Foo.lean", "workspace/build/Foo.lean", "workspace/.hidden.lean", "workspace/auth.json", "workspace/Proof.olean", "outside.lean",
                      # Frozen inputs and board internals are not a worker's own proof sources.
                      "workspace/source-proof/Source.lean", "workspace/discovery-context/Found.lean",
@@ -45,7 +45,7 @@ def test_lists_only_sources_and_project_files(tmp_path):
         write(tmp_path, excluded)
     result = list_formal_artifacts(tmp_path)
     assert [item["path"] for item in result["items"]] == [
-        "solve-workspaces/slot-default-2/Check.lean", "workspace/formal/Proof.lean",
+        "solve-workspaces/slot-agent-2/Check.lean", "workspace/formal/Proof.lean",
         "workspace/formal/lakefile.toml", "workspace/formal/lean-toolchain",
     ]
     assert all(item["downloadable"] for item in result["items"])
@@ -57,7 +57,7 @@ def test_lists_and_reads_small_proof_materials_but_not_general_workspace_files(t
         "workspace/proof/Proof.md", "workspace/formal/check.py",
         "workspace/proof/certificates.json", "workspace/proof/data/table.csv",
         "workspace/proof/notes.txt",
-        "solve-workspaces/slot-default-2/proof/Proof.md",
+        "solve-workspaces/slot-agent-2/proof/Proof.md",
     ]
     excluded = [
         "workspace/notes.md", "workspace/auth.json", "workspace/research/history.json",
@@ -138,7 +138,7 @@ def test_binary_source_rejected(tmp_path):
 
 def test_http_sources_are_downloadable_but_not_verification_evidence(tmp_path):
     service = WebService(tmp_path)
-    run = Orchestrator(service.store).create(Config(), Problem(id="sample", title="Example", statement="1 = 1"), workflow=Workflow.SOLVE)
+    run = Orchestrator(service.store).create(pooled(Config()), Problem(id="sample", title="Example", statement="1 = 1"), workflow=Workflow.SOLVE)
     folder = service.store.run_dir(run.id)
     source = write(folder, "workspace/formal/Proof.lean")
     with serving(service) as (client, _):
@@ -161,7 +161,8 @@ def test_http_sources_are_downloadable_but_not_verification_evidence(tmp_path):
         assert response.status_code == 200
         assert "x-bad" not in response.headers
         assert "%0D%0A" in response.headers["content-disposition"]
-        for invalid in ("../config.yaml", "workspace/../../.matharcs/codex-home/auth.json", "report.md", str(source)):
+        for invalid in ("../config.yaml", "workspace/../../.matharcs/codex-home/auth.json",
+                        "workspace/../../.matharcs/codex-accounts/agent/auth.json", "report.md", str(source)):
             response = client.get(f"/api/runs/{run.id}/artifact", params={"path": invalid})
             assert response.status_code == 400
         assert client.get(f"/api/runs/{run.id}/artifact").status_code == 400
@@ -177,7 +178,7 @@ ODD_NAME = 'formal/证明"\r\nX-Bad: yes.lean'
 
 def test_http_formal_source_serves_the_frozen_submission_not_the_workspace_file(tmp_path):
     service = WebService(tmp_path)
-    config = Config()
+    config = pooled(Config())
     config.formalize.lean.required = False
     engine = Orchestrator(service.store)
     run = engine.create(config, Problem(id="sample", title="Example", statement="n + 0 = n"), workflow=Workflow.FORMALIZE)
