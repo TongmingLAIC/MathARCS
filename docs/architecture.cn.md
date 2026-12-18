@@ -50,6 +50,9 @@ src/matharcs/
   每个智能体只能写运行目录内自己的工作区。它不限制**读取**：智能体的命令能读到运行 MathARCS 的用户所能读到的
   一切，包括其它智能体的工作区和 `.matharcs/` 下的登录信息；除非设置 `native_network_access: false`，这些命令
   还可以联网。请用一个不持有敏感内容的用户来运行 MathARCS。
+  在无法运行该沙箱的环境（禁止用户命名空间的容器）中，可以为智能体显式设置
+  `codex_sandbox_mode: danger-full-access`；它绝不会被自动选用，而且此时命令还能写入该用户可写的任何位置，
+  请改为隔离整台机器。
 - **智能体的任务说明**是 MathARCS 的提示词。Codex 不会载入工作区及其上层的 `AGENTS.md`，也不会载入上层的
   技能和项目配置，因此放在某个仓库里的工作区不会继承那个仓库的指令。你放进智能体登录目录的内容（例如
   `.matharcs/codex-accounts/<登录空间>/AGENTS.md`）和 `~/.agents/skills` 里的技能仍然有效。

@@ -87,6 +87,7 @@ class BackendConfig(Model):
     codex_identity: str | None = Field(default=None, pattern=IDENTIFIER)
     codex_auth: Literal["chatgpt", "api_key"] = "chatgpt"
     codex_api_key_env: str = Field(default="OPENAI_API_KEY", pattern=ENV_NAME)
+    codex_sandbox_mode: Literal["workspace-write", "danger-full-access"] = "workspace-write"
     native_turn_timeout_seconds: float | None = Field(default=None, gt=0)
     native_web_search: Literal["live", "cached", "disabled"] = "live"
     native_network_access: bool = True

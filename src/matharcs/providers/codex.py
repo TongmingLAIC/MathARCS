@@ -72,7 +72,7 @@ class NativeWorkBackend(WorkBackend):
             "persistent_sessions": True,
             "native_tools": True,
             "steering": True,
-            "sandbox": "workspace-write",
+            "sandbox": self.config.codex_sandbox_mode,
             "user_configuration": "isolated MathARCS Codex home with explicit run overrides",
         }
 
@@ -125,7 +125,7 @@ class NativeWorkBackend(WorkBackend):
         command += self.authentication_overrides()
         settings = {
             "approval_policy": "never",
-            "sandbox_mode": "workspace-write",
+            "sandbox_mode": self.config.codex_sandbox_mode,
             "sandbox_workspace_write.writable_roots": [],
             "sandbox_workspace_write.network_access": self.config.native_network_access,
             "sandbox_workspace_write.exclude_tmpdir_env_var": True,
@@ -370,7 +370,7 @@ class NativeWorkBackend(WorkBackend):
                     "capabilities": {},
                 }, remaining())
                 server.notify("initialized")
-                options = {"cwd": str(workspace), "sandbox": "workspace-write", "approvalPolicy": "never"}
+                options = {"cwd": str(workspace), "sandbox": self.config.codex_sandbox_mode, "approvalPolicy": "never"}
                 if self.config.model:
                     options["model"] = self.config.model
                 method = "thread/resume" if session_id else "thread/start"
@@ -380,8 +380,13 @@ class NativeWorkBackend(WorkBackend):
                 thread = opened.get("thread") if isinstance(opened.get("thread"), dict) else {}
                 thread_id = thread.get("id")
                 sandbox = opened.get("sandbox")
-                if isinstance(sandbox, dict) and sandbox.get("type") not in (None, "workspaceWrite"):
-                    raise ValueError("Codex did not apply the workspace-write sandbox")
+                expected_sandbox = (
+                    "dangerFullAccess"
+                    if self.config.codex_sandbox_mode == "danger-full-access"
+                    else "workspaceWrite"
+                )
+                if isinstance(sandbox, dict) and sandbox.get("type") not in (None, expected_sandbox):
+                    raise ValueError(f"Codex did not apply the {self.config.codex_sandbox_mode} sandbox")
                 atomic_write(directory / "thread.json", json_text({"method": method, "thread_id": thread_id}))
                 record({"type": "thread.started", "thread_id": thread_id})
                 consume(reader)

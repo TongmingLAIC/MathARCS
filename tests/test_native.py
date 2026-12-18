@@ -248,6 +248,19 @@ def test_native_defaults_pin_model_and_preserve_native_tools(tmp_path, auth):
     assert not any(c.startswith(("features.multi_agent=", "features.memories=")) for c in cmd)
 
 
+def test_full_access_sandbox_only_when_configured(tmp_path):
+    default = NativeWorkBackend(BackendConfig(), root=tmp_path)
+    assert default.capabilities()["sandbox"] == "workspace-write"
+    backend = NativeWorkBackend(BackendConfig(codex_sandbox_mode="danger-full-access"), root=tmp_path)
+    backend.executable = "codex"
+    cmd = backend.native_command(tmp_path, tmp_path / "workspace", None)
+    assert 'sandbox_mode="danger-full-access"' in cmd
+    assert 'sandbox_mode="workspace-write"' not in cmd
+    assert backend.capabilities()["sandbox"] == "danger-full-access"
+    with pytest.raises(ValueError):
+        BackendConfig(codex_sandbox_mode="read-only")
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_configured_capabilities_and_reviewer_memory_isolation(tmp_path, enabled):
     backend = NativeWorkBackend(BackendConfig(native_multi_agent=enabled, native_memories=enabled), root=tmp_path)

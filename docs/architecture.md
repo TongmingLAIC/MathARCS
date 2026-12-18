@@ -68,6 +68,9 @@ kind and their acceptance gate.
   running MathARCS can read, including other agents' workspaces and the logins under
   `.matharcs/`, and they have network access unless `native_network_access: false`. Run
   MathARCS as a user that holds nothing an agent must not see.
+  Where that sandbox cannot run (a container that forbids user namespaces), an agent may set
+  `codex_sandbox_mode: danger-full-access` explicitly; it is never chosen automatically, and
+  its commands can then also write anywhere that user can, so isolate the machine itself.
 - **An agent's brief** is MathARCS's prompt. Codex loads no `AGENTS.md` from the workspace or
   above it, and no skills or project configuration from above it, so a workspace kept inside
   a repository does not inherit that repository's instructions. What you place in an agent's

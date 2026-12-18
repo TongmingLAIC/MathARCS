@@ -17,6 +17,11 @@ backend:
   native_web_search: live     # live | cached | disabled
   native_network_access: true
   native_turn_timeout_seconds: null   # null: a turn ends at its own natural milestone
+  codex_sandbox_mode: workspace-write # danger-full-access only where Codex's sandbox cannot run
+                              # (e.g. a container without user namespaces): commands may then
+                              # write anywhere the MathARCS user can; isolate the machine instead
+                              # 仅在 Codex 沙箱无法运行时（如不支持用户命名空间的容器）设为
+                              # danger-full-access：此时命令可写入 MathARCS 用户能写的任何位置
 
 agents: []                    # entries here are explicit: they do not inherit `backend`
 # agents:
