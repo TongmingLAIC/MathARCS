@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_serializer, model_validator
 
 from matharcs.models import Model
 
@@ -88,6 +88,19 @@ class BackendConfig(Model):
     codex_auth: Literal["chatgpt", "api_key"] = "chatgpt"
     codex_api_key_env: str = Field(default="OPENAI_API_KEY", pattern=ENV_NAME)
     codex_sandbox_mode: Literal["workspace-write", "danger-full-access"] = "workspace-write"
+
+    @model_serializer(mode="wrap")
+    def _omit_default_sandbox_mode(self, handler):
+        """Keep the default out of serialized routes.
+
+        Route JSON is fingerprinted (``route_fingerprint``) and that digest is
+        stored with saved attempts: adding a field with a default must not
+        change the digest of routes recorded before the field existed.
+        """
+        data = handler(self)
+        if isinstance(data, dict) and self.codex_sandbox_mode == "workspace-write":
+            data.pop("codex_sandbox_mode", None)
+        return data
     native_turn_timeout_seconds: float | None = Field(default=None, gt=0)
     native_web_search: Literal["live", "cached", "disabled"] = "live"
     native_network_access: bool = True
