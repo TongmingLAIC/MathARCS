@@ -760,3 +760,13 @@ def test_old_shared_session_is_not_resumed_or_copied(tmp_path, native_config, mo
     assert not (backend.identity.home / "sessions").exists()
     assert not (tmp_path / "attempt").exists()
     assert record.read_bytes() == before
+
+
+def test_default_sandbox_mode_stays_out_of_the_serialized_route():
+    from matharcs.solve.routes import route_fingerprint
+
+    default = BackendConfig()
+    assert "codex_sandbox_mode" not in default.model_dump(mode="json")
+    full = BackendConfig(codex_sandbox_mode="danger-full-access")
+    assert full.model_dump(mode="json")["codex_sandbox_mode"] == "danger-full-access"
+    assert route_fingerprint(default) != route_fingerprint(full)
